@@ -1,0 +1,353 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>直播回看 · 本地回归测试</title>
+<style>
+  body { margin: 24px; background: #11151e; color: #f9fafc; font: 15px/1.7 sans-serif; }
+  #live-player { position: relative; width: min(100%, 780px); aspect-ratio: 16/9; }
+  video { width: 100%; height: 100%; background: black; }
+</style>
+<div id="live-player"><video muted playsinline></video></div>
+<div class="chat-items" hidden></div>
+<pre>生成测试片段…</pre>
+<script>
+  history.replaceState(null, '', '/1234');
+  const setting = 'bili-rewind.smartMinutes';
+  const sizeKey = 'bili-rewind.cacheMB';
+  const original = localStorage.getItem(setting);
+  const originalSize = localStorage.getItem(sizeKey);
+  localStorage.removeItem(setting);
+  localStorage.removeItem(sizeKey);
+  // 本页替代扩展消息通道，人工控制模型响应时间，不发送网络请求。
+  const requests = [];
+  window.chrome.runtime = {
+    id: 'local-fixture',
+    sendMessage: message => message.type === 'vision' ? Promise.resolve(1) :
+      new Promise(resolve => requests.push({ message, resolve }))
+  };
+</script>
+<script src="/BiliRewind/highlights.js"></script>
+<script src="/BiliRewind/archive.js"></script>
+<script src="/BiliRewind/rewind.js"></script>
+<script type="module">
+  const out = document.querySelector('pre');
+  const live = document.querySelector('video');
+  const waitEvent = (target, type) => new Promise(resolve => target.addEventListener(type, resolve, { once: true }));
+  const wait = async predicate => {
+    const limit = performance.now() + 16000;
+    while (!predicate()) {
+      if (performance.now() > limit) throw new Error('超时 ' + predicate);
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+  };
+  const check = (condition, message) => {
+    if (!condition) throw new Error(message);
+    out.textContent += '\n✓ ' + message;
+  };
+
+  // 生成约一秒的裸测试图，重复写入不同的媒体时间，不需要联网或下载样片。
+  const type = 'video/mp4;codecs=avc1.42E01E';
+  async function record(score = false) {
+    const canvas = document.createElement('canvas');
+    canvas.width = 320;
+    canvas.height = 180;
+    const ctx = canvas.getContext('2d');
+    const stream = canvas.captureStream(12);
+    const recorder = new MediaRecorder(stream, { mimeType: type });
+    const result = waitEvent(recorder, 'dataavailable');
+    recorder.start();
+    for (let i = 0; i < 13; i++) {
+      ctx.fillStyle = '#25446b';
+      ctx.fillRect(0, 0, 320, 180);
+      ctx.fillStyle = '#ff77a1';
+      ctx.fillRect(i * 20, 70, 20, 40);
+      if (score) {
+        ctx.fillStyle = 'white';
+        ctx.fillRect(100, 10, 120, 32);
+        ctx.fillStyle = 'black';
+        ctx.font = '24px sans-serif';
+        ctx.fillText('2 - 1', 130, 35);
+      }
+      await new Promise(resolve => setTimeout(resolve, 85));
+    }
+    recorder.stop();
+    stream.getTracks().forEach(t => t.stop());
+    return (await result).data.arrayBuffer();
+  }
+
+  async function run() {
+    const [movie, scored] = await Promise.all([record(), record(true)]);
+    function firstFragment(bytes) {
+      const view = new DataView(bytes);
+      let start = 0;
+      while (view.getUint32(start + 4) !== 0x6d6f6f66) start += view.getUint32(start); // moof
+      return start;
+    }
+    const start = firstFragment(movie);
+    const scoreSegment = scored.slice(firstFragment(scored));
+    const source = new MediaSource();
+    const url = URL.createObjectURL(source);
+    live.src = url;
+    await waitEvent(source, 'sourceopen');
+    const buffer = source.addSourceBuffer(type);
+    const write = async bytes => {
+      buffer.appendBuffer(bytes);
+      await waitEvent(buffer, 'updateend');
+    };
+    await write(movie.slice(0, start));
+    const segment = movie.slice(start);
+    const root = () => document.querySelector('bili-rewind')?.shadowRoot;
+    const toggleWhole = () => {
+      root().querySelector('#settings').click();
+      root().querySelector('#whole').click();
+      root().querySelector('button[type=submit]').click();
+    };
+    let end = 0;
+    while (end < 7235) {
+      buffer.timestampOffset = end;
+      await write(end >= 50 && end < 70 ? scoreSegment : segment);
+      const next = buffer.buffered.end(buffer.buffered.length - 1);
+      if (next <= end) throw new Error('测试片段未推进');
+      if (end < 10 && next >= 10) {
+        live.currentTime = 7;
+        await wait(() => +root()?.querySelector('input').max === 7);
+        check(root().querySelector('#limit').textContent === '智能' && !root().querySelector('#smart, #temp'),
+          '进房默认智能保留，无需勾选智能模式或临时缓存');
+        toggleWhole();
+      }
+      end = next;
+    }
+    const cards = root().querySelector('#cards');
+    const heat = root().querySelector('canvas');
+    live.currentTime = 42;
+    live.playbackRate = 2;
+    await live.play();
+    await wait(() => live.currentTime > 66);
+    live.pause();
+    live.playbackRate = 1;
+    check(requests.length === 1 && requests[0].message.visualOnly && requests[0].message.lines.length === 0 &&
+      requests[0].message.image?.startsWith('data:image/jpeg;base64,'), '没有弹幕时，视频中持续出现的比分牌会单独送审');
+    check(!cards.childElementCount && heat.hidden, '画面审核中不提前发布卡片或标记');
+    requests.shift().resolve({ title: '比分反超', summary: '比分变成 2 比 1', evidence: '画面上方出现比分' });
+    await wait(() => cards.childElementCount === 1);
+    check(cards.textContent.includes('AI 看点 · 画面') && !heat.hidden &&
+      heat.getContext('2d').getImageData(0, 0, heat.width, heat.height).data.some(n => n),
+      '没有弹幕热度时也显示画面卡片和时间轴标记');
+    const chat = document.querySelector('.chat-items');
+    const burst = async (time, lines) => {
+      live.currentTime = time;
+      await wait(() => !live.seeking && live.readyState >= 3);
+      await live.play();
+      for (const line of lines) {
+        const item = document.createElement('div');
+        item.className = 'chat-item danmaku-item';
+        item.dataset.danmaku = line;
+        chat.append(item);
+      }
+      await Promise.resolve();
+      live.pause();
+    };
+    await burst(6101, Array(8).fill('刷屏'));
+    await burst(6293, ['准备开始']);
+    await burst(6297, ['注意']);
+    await burst(6301, ['来了', '这波残血反杀', '极限反杀', '残血反杀太秀了', '精彩的反杀', '这波残血反杀真帅']);
+    await burst(6306, ['又来', '来了', '太快', '精彩', '好看']);
+    live.currentTime = 6314;
+    await wait(() => requests.length > 0);
+    await burst(6316, ['卡顿', '卡住了', '好卡', '画面卡了', '断流', '没声音', '恢复了']);
+    live.currentTime = 7230;
+    await wait(() => live.readyState > 2 && !live.seeking);
+    await wait(() => +root()?.querySelector('input[type=range]').max >= 7230);
+    const slider = root().querySelector('input[type=range]');
+    const video = root().querySelector('video');
+    const seek = t => {
+      slider.value = t;
+      slider.dispatchEvent(new Event('change'));
+    };
+    const moments = root().querySelector('#moments');
+    check(!heat.hidden && heat.getContext('2d').getImageData(0, 0, heat.width, heat.height).data.some(n => n),
+      '弹幕流在时间轴上绘出热力图');
+    moments.click();
+    check(!root().querySelector('aside').hidden && cards.childElementCount === 1 &&
+      cards.textContent.includes('比分反超'), '弹幕高峰审核通过前仅展示已经通过的画面看点');
+    await wait(() => requests.length === 2);
+    const { message, resolve } = requests[0];
+    check(message.type === 'peak' && message.lines.length === 7 && message.lines.includes('注意') &&
+      !message.lines.includes('刷屏') && !message.lines.includes('又来'), '滑动窗口包含跨固定周期的弹幕，过滤刷屏和相邻较弱高峰');
+    check(requests[1].message.lines.includes('卡顿'), '15 秒后的新高峰单独审核');
+    requests[1].resolve({ highlight: false });
+    check(message.visionVersion === 1 && message.image?.startsWith('data:image/jpeg;base64,') &&
+      message.image.length <= 640000, '新看点将弹幕和大小受限的 JPEG 一起发送');
+    const montage = new Image();
+    montage.src = message.image;
+    await montage.decode();
+    check(montage.width === 1152 && montage.height === 648, '高峰前后的画面按时间组成一张拼图');
+    resolve({ title: '极限反杀', summary: '观众热议残血反杀 <img src=x>。', evidence: '画面中出现粉色矩形' });
+    await wait(() => cards.childElementCount === 2);
+    check(!cards.textContent.includes('卡顿') && cards.textContent.includes('比分反超'), '否决的高峰不占用卡片，不覆盖已通过的事件');
+    check(cards.firstChild.childNodes[1].textContent.includes('反杀') && cards.querySelector('q').textContent.includes('反杀'),
+      '忽略单一刷屏，合并相邻高峰，保留相关标题和本地代表发言');
+    check(cards.textContent.includes('图文总结') && cards.textContent.includes('极限反杀') &&
+      !cards.textContent.includes('画面依据') && !cards.textContent.includes('画面中出现粉色矩形') &&
+      cards.textContent.includes('<img src=x>') && !cards.querySelector('img'), 'AI 标题与摘要以纯文本显示，保留回看入口');
+    cards.firstChild.click();
+    await wait(() => !video.hidden && video.readyState >= 3);
+    check(video.currentTime >= 6285.9 && video.currentTime < 6288 && root().querySelector('aside').hidden,
+      '看点卡片自动跳到高峰前 15 秒');
+    root().querySelector('#back').click();
+    const rect = heat.getBoundingClientRect();
+    heat.dispatchEvent(new MouseEvent('click', { clientX: rect.left + rect.width * 6301 / 7230 }));
+    await wait(() => !video.hidden && video.readyState >= 3);
+    check(video.currentTime >= 6285.9 && video.currentTime < 6288, '点击热力图金色标记回看同一片段');
+    root().querySelector('#back').click();
+    check(+slider.min === 0 && root().querySelector('#limit').textContent === '整场', '整场模式超过两小时仍保留进房起点');
+    seek(0);
+    await wait(() => !video.hidden && video.readyState >= 3);
+    check(video.currentTime < 2, '两小时后仍能从入场第一秒解码播放');
+    root().querySelector('#back').click();
+    toggleWhole();
+    check(root().querySelector('#limit').textContent === '智能' && +slider.min === 0,
+      '关闭整场保留后自动回到智能保留，默认不限时长');
+    root().querySelector('#settings').click();
+    const duration = root().querySelector('#minutes');
+    check(duration.value === '' && duration.checkValidity(), '智能保留允许时长留空');
+    duration.value = 120;
+    root().querySelector('button[type=submit]').click();
+    check(+slider.min === 30 && +slider.max === 7230, '设置时长后 7230 秒时保留最近 7200 秒');
+    check(root().querySelector('span').textContent.includes('02:00:00'), '小时格式显示正确');
+    seek(0);
+    await wait(() => !video.hidden && !video.paused && video.readyState >= 3);
+    check(video.currentTime >= 30 && video.currentTime < 32, '可回到两小时前的窗口起点');
+    seek(430);
+    await wait(() => !video.paused && video.readyState >= 3 && video.currentTime >= 430);
+    check(video.currentTime < 432, '连续拖动后跳转到中间位置');
+    await wait(() => video.currentTime > 439);
+    check(!video.paused && live.currentTime === 7230, '回放持续补入新片段，原播放器进度不受影响');
+    root().querySelector('#pause').click();
+    check(video.paused, '暂停回看');
+    live.currentTime = 7233;
+    await wait(() => +slider.min === 33);
+    check(+slider.max === 7233 && video.paused, '暂停期间可回看窗口随直播滚动');
+    root().querySelector('#back').click();
+    check(video.hidden && !video.hasAttribute('src') && live.muted, '回到直播并释放回放源，保留原静音状态');
+
+    const rate = root().querySelector('#rate');
+    seek(7215);
+    await wait(() => !rate.hidden && !video.paused);
+    for (const speed of [1.5, 2, 3]) {
+      rate.value = speed;
+      rate.dispatchEvent(new Event('change'));
+      check(video.playbackRate === speed && live.playbackRate === 1, speed + ' 倍速只影响回看');
+    }
+    const initialRate = new Promise(resolve => video.addEventListener('playing', () => resolve(video.playbackRate), { once: true }));
+    seek(7229);
+    await wait(() => !video.paused && video.currentTime >= 7229);
+    check(await initialRate === 3, '重新定位后从播放开始就使用所选倍速');
+    check(video.playbackRate === 3, '重新定位保留倍速');
+    await wait(() => video.hidden);
+    check(rate.hidden && rate.value === '1' && live.muted, '追上直播自动返回并重置倍速');
+
+    const field = root().querySelector('#minutes');
+    const size = root().querySelector('#size');
+    const meter = root().querySelector('meter');
+    const settings = root().querySelector('#settings');
+    settings.click();
+    check(field.valueAsNumber === 120, '记住自定义的 120 分钟上限');
+    check(size.valueAsNumber === 4000 && meter.max === 4e9 && meter.value > 1e6, '默认上限 4 GB，显示实际缓存字节数');
+    for (const value of ['', '0', '-1', '1.5', '100001']) {
+      size.value = value;
+      check(!size.checkValidity(), '拒绝无效空间上限 ' + (value || '空值'));
+    }
+    size.value = '100000';
+    check(size.checkValidity(), '接受上限 100000 MB');
+    for (const value of ['0', '-1', '1.5', '1441']) {
+      field.value = value;
+      check(!field.checkValidity(), '拒绝无效分钟数 ' + (value || '空值'));
+    }
+    field.value = '1440';
+    check(field.checkValidity(), '接受上限 1440 分钟');
+    root().querySelector('button[type=button]').click();
+    check(+slider.min === 33 && localStorage.getItem(setting) === '120', '取消不改变缓存和保存值');
+    const save = (value, mb) => {
+      settings.click();
+      field.value = value;
+      if (mb != null) size.value = mb;
+      root().querySelector('button[type=submit]').click();
+    };
+    seek(6000);
+    await wait(() => !video.hidden && video.currentTime >= 6000);
+    save(120, 1);
+    settings.click();
+    check(+slider.min > 6000 && +slider.min < 7173 && video.hidden && localStorage.getItem(sizeKey) === '1',
+      '空间先满时淘汰最早的分片，过期回放退出并记住上限');
+    check(meter.value > 1e6 - segment.byteLength && meter.value <= 1e6 && meter.max === 1e6,
+      '1 MB 空间按整段保留，未超出上限');
+    root().querySelector('button[type=button]').click();
+    seek(0);
+    await wait(() => !video.hidden && video.readyState >= 3);
+    check(video.currentTime >= +slider.min - 0.1 && video.currentTime < +slider.min + 2, '按空间裁剪后仍可从起点解码');
+    save(1);
+    check(+slider.min === 7173 && video.hidden, '缩短到 1 分钟立即生效，过期回放自动退出');
+    check(heat.hidden && !cards.childElementCount, '过期热力和看点随缓存移除');
+    seek(0);
+    await wait(() => !video.hidden && video.readyState >= 3);
+    check(video.currentTime >= 7173 && video.currentTime < 7175, '缩短后仍可从新起点解码');
+    save(137);
+    check(+slider.min === 7173 && !video.hidden && localStorage.getItem(setting) === '137',
+      '延长并记住自定义时长，保留当前回放，不恢复过期内容');
+    live.currentTime = 7234;
+    await wait(() => +slider.max === 7234);
+    check(+slider.min === 7173, '延长后继续累积新内容');
+    live.removeAttribute('src');
+    live.load();
+    await wait(() => !root());
+    check(!root(), '切流时卸载旧进度条');
+    URL.revokeObjectURL(url);
+
+    const other = new MediaSource();
+    const newURL = URL.createObjectURL(other);
+    live.src = newURL;
+    await waitEvent(other, 'sourceopen');
+    const switched = other.addSourceBuffer(type);
+    switched.appendBuffer(movie);
+    await waitEvent(switched, 'updateend');
+    live.currentTime = 0.5;
+    await wait(() => +root()?.querySelector('input').max === 0.5);
+    check(+root().querySelector('input').min === 0, '新流从零开始，不混入上一个视频');
+    check(root().querySelector('#limit').textContent === '137分钟', '切流后保留设置');
+    // 在分片前加上合法的 MP4 free box，模拟单个分片大于空间上限。
+    const padded = new Uint8Array(1e6 + segment.byteLength);
+    new DataView(padded.buffer).setUint32(0, 1e6);
+    padded.set([102, 114, 101, 101], 4);
+    padded.set(new Uint8Array(segment), 1e6);
+    switched.timestampOffset = switched.buffered.end(0);
+    switched.appendBuffer(padded);
+    await waitEvent(switched, 'updateend');
+    await wait(() => root().querySelector('#status').textContent.includes('调高容量'));
+    root().querySelector('#settings').click();
+    check(!root().querySelector('form').hidden && root().querySelector('input').disabled,
+      '空间连一片都放不下时仍能打开设置，停用过期进度条');
+    root().querySelector('#size').value = 4000;
+    root().querySelector('#minutes').value = '';
+    root().querySelector('button[type=submit]').click();
+    check(!localStorage.getItem(setting) && root().querySelector('#limit').textContent === '智能',
+      '清空时长可恢复智能保留默认值');
+    const nextStart = switched.buffered.end(0);
+    switched.timestampOffset = nextStart;
+    switched.appendBuffer(segment);
+    await waitEvent(switched, 'updateend');
+    live.currentTime = nextStart + 0.5;
+    await wait(() => +root().querySelector('input').max > nextStart);
+    check(+root().querySelector('input').min === nextStart, '调高上限后从新片段恢复缓存');
+    URL.revokeObjectURL(newURL);
+    document.title = 'PASS';
+  }
+  run().catch(error => {
+    out.textContent += '\n✗ ' + error.stack;
+    document.title = 'FAIL';
+  }).finally(() => {
+    if (original == null) localStorage.removeItem(setting);
+    else localStorage.setItem(setting, original);
+    if (originalSize == null) localStorage.removeItem(sizeKey);
+    else localStorage.setItem(sizeKey, originalSize);
+  });
+</script>

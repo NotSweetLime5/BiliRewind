@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI 看点设置 · BiliRewind</title>
+<style>
+  * { box-sizing:border-box }
+  body { margin:0; background:#10141d; color:#f4f6fa; font:14px/1.65 "Microsoft YaHei",sans-serif }
+  main { max-width:560px; margin:clamp(20px,7vh,88px) auto; padding:0 18px }
+  header,footer { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap }
+  header { color:#ff91b3; font-weight:600; letter-spacing:.4px }
+  #mode { font-size:12px; color:#d6ddeb; border:1px solid #424b60; padding:2px 10px; border-radius:14px }
+  h1 { margin:13px 0 5px; font-size:27px }
+  p { margin:0 0 18px; color:#bac4d5 }
+  fieldset { padding:20px; margin:0; background:#1b2230; border:1px solid #313c51; border-radius:14px; min-width:0 }
+  label { display:block; margin-bottom:16px; font-weight:600 }
+  input { display:block; margin-top:5px; color:white; background:#101722; border:1px solid #48546a;
+    padding:10px 12px; width:100%; border-radius:7px; font:14px/1.5 Consolas,monospace }
+  #vision { display:inline-block; width:auto; margin:0 8px 0 0; accent-color:#ee6895 }
+  :focus-visible { outline:2px solid #ff8db0; outline-offset:2px }
+  small { display:block; color:#bac4d5; font-size:12px; font-weight:400; margin-top:5px }
+  button { cursor:pointer; border:0; border-radius:7px; color:#edf2fc; background:#333e54; font:inherit; padding:7px 14px }
+  button:disabled { opacity:.55; cursor:default }
+  button:enabled:hover { filter:brightness(1.15) }
+  button[type=submit] { background:#ee6895; color:#161621; font-weight:bold }
+  #clear { background:transparent; padding:7px 0; color:#ff9fbd }
+  #http { color:#ffc38a }
+  [hidden] { display:none }
+  #status { margin:12px 0 0; color:#99e1ca; overflow-wrap:anywhere }
+  #status.error { color:#ffb196 }
+</style>
+<main>
+  <header>BiliRewind <span id="mode">本地提取</span></header>
+  <h1>AI 看点设置</h1>
+  <p>保存后，所有 B 站直播间都会自动筛选新看点。每次最多发送 32 条弹幕正文，可能产生费用。未配置或接口失败时保留本地弹幕看点。</p>
+  <form autocomplete="off">
+    <fieldset disabled>
+      <label>接口地址 · Base URL
+        <input id="base" type="url" required placeholder="https://api.example.com/v1" spellcheck="false">
+        <small>支持 Strata 和兼容 OpenAI Chat Completions 的接口。</small>
+        <small id="http">HTTP 会明文传输密钥、弹幕及选发的画面，仅限可信局域网使用。</small>
+      </label>
+      <label>模型 ID
+        <input id="model" required maxlength="160" placeholder="填写服务商提供的模型 ID" spellcheck="false">
+      </label>
+      <label>API Key
+        <input id="key" type="password" autocomplete="new-password" placeholder="粘贴自己的密钥，无需 Bearer 前缀">
+        <small>保存在此浏览器的扩展本地存储，未加密，不同步。更换接口地址需重新填写。</small>
+      </label>
+      <label><input id="vision" type="checkbox">结合直播画面，自动兼容纯文本模型
+        <small>开启后，弹幕高峰或持续的局部画面变化都可能触发请求。即使没有弹幕，也会自动发送一张直播画面拼图，可能增加费用。接口拒图后仅处理弹幕高峰。</small>
+        <small id="fallback" hidden>当前配置已自动退回纯弹幕。重新保存后，下个看点会再次尝试图片。</small>
+      </label>
+      <footer>
+        <button type="submit">保存并启用</button>
+        <button id="test" type="button" disabled>测试文字连接</button>
+        <button id="clear" type="button" hidden>停用并删除密钥</button>
+      </footer>
+      <small>文字测试只发送示例弹幕，不测试图片。</small>
+    </fieldset>
+  </form>
+  <p id="status" role="status"></p>
+</main>
+<script src="api.js"></script>
+<script src="options.js"></script>
+</html>

@@ -1,0 +1,9 @@
+{
+  "name": "bilirewind-encoder",
+  "private": true,
+  "scripts": { "build": "node build.mjs" },
+  "dependencies": {
+    "esbuild": "0.25.12",
+    "mediabunny": "1.66.8"
+  }
+}

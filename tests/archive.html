@@ -1,0 +1,395 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>智能保留测试</title>
+<button id="start">开始测试</button>
+<pre></pre>
+<div id="live-player" style="position:relative;width:800px;height:450px"><video muted playsinline style="width:100%"></video></div>
+<script>history.replaceState(null, '', '/5678');</script>
+<script src="/BiliRewind/archive.js"></script>
+<script>
+  const encoder = window.__biliRewindArchive;
+  const keys = ['bili-rewind.cacheMB', 'bili-rewind.smartMinutes'];
+  const saved = keys.map(key => localStorage.getItem(key));
+  const restore = () => keys.forEach((key, i) => {
+    if (saved[i] == null) localStorage.removeItem(key);
+    else localStorage.setItem(key, saved[i]);
+  });
+  keys.forEach(key => localStorage.removeItem(key));
+</script>
+<script src="/BiliRewind/rewind.js"></script>
+<script>restore();</script>
+<script type="module">
+  const log = text => document.querySelector('pre').textContent += text + '\n';
+  const check = (ok, text) => {
+    if (!ok) throw new Error(text);
+    log('✓ ' + text);
+  };
+  const wait = async predicate => {
+    const until = performance.now() + 30000;
+    while (!await predicate()) {
+      if (performance.now() > until) throw new Error('等待超时 ' + predicate);
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+  };
+  const event = (node, name) => new Promise(resolve => node.addEventListener(name, resolve, { once: true }));
+  const type = 'video/mp4;codecs="avc1.42E028,mp4a.40.2"';
+  const videoType = 'video/mp4;codecs=avc1.42E028';
+  const audioType = 'audio/mp4;codecs=mp4a.40.2';
+  const databases = async () => (await indexedDB.databases()).map(db => db.name)
+    .filter(name => name.startsWith('bili-rewind-temp-'));
+  async function fixture() {
+    const c = document.createElement('canvas');
+    c.width = 1920;
+    c.height = 1080;
+    const ctx = c.getContext('2d');
+    ctx.scale(2, 2);
+    const stream = c.captureStream(24);
+    const sound = new AudioContext();
+    await sound.resume();
+    const dst = sound.createMediaStreamDestination();
+    const gen = sound.createConstantSource();
+    gen.offset.value = 0;
+    gen.connect(dst);
+    gen.start();
+    stream.addTrack(dst.stream.getAudioTracks()[0]);
+    const recorders = [
+      new MediaRecorder(stream, { mimeType: type, videoBitsPerSecond: 4000000 }),
+      new MediaRecorder(new MediaStream(stream.getVideoTracks()), { mimeType: videoType, videoBitsPerSecond: 4000000 }),
+      new MediaRecorder(new MediaStream(stream.getAudioTracks()), { mimeType: audioType })
+    ];
+    const data = recorders.map(recorder => event(recorder, 'dataavailable'));
+    const pattern = document.createElement('canvas');
+    pattern.width = 1440;
+    pattern.height = 700;
+    const paint = pattern.getContext('2d');
+    for (let j = 0; j < 14000; j++) {
+      paint.fillStyle = 'hsl(' + j * 17 % 360 + ' 58% 39%)';
+      paint.fillRect(j * 1457 % 1440, (j * 117 + j * j) % 700, 17, 15);
+    }
+    for (const recorder of recorders) recorder.start();
+    for (let n = 0; n < 96; n++) {
+      const step = Math.max(n - 47, 0);
+      ctx.drawImage(pattern, -step * 7, -step * 2);
+      ctx.fillStyle = '#222';
+      ctx.fillRect(0, 0, 960, 56);
+      ctx.fillStyle = 'white';
+      ctx.font = '26px sans-serif';
+      ctx.fillText('SCORE   ' + (step ? '2 - 1' : '1 - 1'), 30, 38);
+      await new Promise(resolve => setTimeout(resolve, 42));
+    }
+    for (const recorder of recorders) recorder.stop();
+    stream.getTracks().forEach(t => t.stop());
+    gen.stop();
+    await sound.close();
+    return Promise.all(data.map(async result => split((await result).data)));
+  }
+  async function split(file) {
+    const bytes = new DataView(await file.arrayBuffer());
+    let i = 0;
+    while (bytes.getUint32(i + 4) !== 0x6d6f6f66) i += bytes.getUint32(i);
+    return { init: file.slice(0, i), segment: file.slice(i) };
+  }
+  // 复现 B 站合轨流，AAC 首包在 MP4 索引里被标成非同步包。只改标志位，不改音频。
+  async function deltaAudio({ init, segment }) {
+    const header = new DataView(await init.arrayBuffer());
+    const media = new DataView(await segment.arrayBuffer());
+    function box(data, name, start = 0, end = data.byteLength) {
+      for (let i = start; i + 8 <= end && data.getUint32(i) >= 8; i += data.getUint32(i)) {
+        const kind = String.fromCharCode(...new Uint8Array(data.buffer, i + 4, 4));
+        if (kind === name) return i;
+        if (['moov', 'mvex', 'moof', 'traf', 'mdia'].includes(kind)) {
+          const found = box(data, name, i + 8, i + data.getUint32(i));
+          if (found != null) return found;
+        }
+      }
+    }
+    const moov = box(header, 'moov');
+    let audioId;
+    for (let i = moov + 8; i < moov + header.getUint32(moov); i += header.getUint32(i)) {
+      if (header.getUint32(i + 4) !== 0x7472616b) continue;
+      const end = i + header.getUint32(i);
+      const handler = box(header, 'hdlr', i + 8, end);
+      if (header.getUint32(handler + 16) !== 0x736f756e) continue;
+      const tkhd = box(header, 'tkhd', i + 8, end);
+      audioId = header.getUint32(tkhd + (header.getUint8(tkhd + 8) ? 28 : 20));
+    }
+    const moof = box(media, 'moof');
+    let offset = moof + 8;
+    while (offset < moof + media.getUint32(moof)) {
+      const end = offset + media.getUint32(offset);
+      const tfhd = box(media, 'tfhd', offset, end);
+      if (tfhd != null && media.getUint32(tfhd + 12) === audioId) {
+        const trun = box(media, 'trun', offset, end);
+        const flags = media.getUint32(trun + 8);
+        if (flags & 0x404) {
+          let field = trun + 16 + (flags & 1 ? 4 : 0);
+          if (!(flags & 4)) field += (flags & 256 ? 4 : 0) + (flags & 512 ? 4 : 0);
+          media.setUint32(field, 0x01010000);
+        } else if (media.getUint32(tfhd + 8) & 32) {
+          media.setUint32(tfhd + media.getUint32(tfhd) - 4, 0x01010000);
+        } else {
+          const trex = box(header, 'trex');
+          const audio = header.getUint32(trex + 12) === audioId ? trex : trex + header.getUint32(trex);
+          if (header.getUint32(audio + 12) !== audioId) throw new Error('未找到测试音轨');
+          header.setUint32(audio + 28, 0x01010000);
+        }
+        return [new Blob([header]), [new Blob([media])]];
+      }
+      offset = end;
+    }
+    throw new Error('未找到 AAC 分片');
+  }
+  async function run() {
+    const [muxed, picture, sound] = await fixture();
+    const { init, segment } = muxed;
+    const existing = await databases();
+    const localDatabases = async () => (await databases()).filter(name => !existing.includes(name));
+    check(!await encoder.compact(init, [new Blob([new Uint8Array(8000001)])], () => false),
+      '跳过超过 8 MB 的编码任务');
+    check(await encoder.startsWithKey(init, segment), '合轨视频从关键帧开始');
+    const compact = await encoder.compact(init, [segment], () => false);
+    check(compact?.blob.size < segment.size, '精简片段含初始化段仍小于原始片段');
+    const repaired = await encoder.compact(...await deltaAudio(muxed), () => false);
+    check(repaired?.type.includes('mp4a') && repaired.blob.size < segment.size, 'AAC 首包标记异常的合轨直播也能压缩并保留音轨');
+    log(JSON.stringify({ original: segment.size, compact: compact.blob.size, type: compact.type }));
+    const probe = document.createElement('video');
+    probe.muted = true;
+    probe.src = URL.createObjectURL(compact.blob);
+    const times = [];
+    const frame = (_, metadata) => {
+      times.push(metadata.mediaTime);
+      if (!probe.ended) probe.requestVideoFrameCallback(frame);
+    };
+    probe.requestVideoFrameCallback(frame);
+    await probe.play();
+    await wait(() => probe.ended);
+    const quiet = times.filter(t => t < 1.8).length;
+    const action = times.filter(t => t >= 2.5 && t < 4.3).length;
+    log('等长静态 / 运动区间实际显示帧数 ' + quiet + ' / ' + action);
+    check(quiet > 2 && action > quiet * 1.5, '画面变化加快时保留更多帧');
+    URL.revokeObjectURL(probe.src);
+    const live = document.querySelector('video');
+    const source = new MediaSource();
+    const url = URL.createObjectURL(source);
+    live.src = url;
+    await event(source, 'sourceopen');
+    const buffer = source.addSourceBuffer(type);
+    const write = async blob => {
+      buffer.appendBuffer(await blob.arrayBuffer());
+      await event(buffer, 'updateend');
+    };
+    await write(init);
+    let end = 0;
+    while (end < 152) {
+      buffer.timestampOffset = end;
+      await write(segment);
+      const next = buffer.buffered.end(buffer.buffered.length - 1);
+      if (next <= end) throw new Error('测试片段未推进');
+      end = next;
+    }
+    live.currentTime = end - 2;
+    const host = () => document.querySelector('bili-rewind');
+    const $ = selector => host()?.shadowRoot.querySelector(selector);
+    await wait(() => +$('input[type=range]')?.max > 149);
+    const slider = $('input[type=range]'), video = $('video');
+    const seek = time => {
+      slider.value = time;
+      slider.dispatchEvent(new Event('change'));
+    };
+    host().dispatchEvent(new CustomEvent('rewind-peak', { detail: JSON.stringify({
+      time: 31, count: 0, visualOnly: true, ai: { title: '比分反超', evidence: '2-1' }
+    }) }));
+    $('#settings').click();
+    const used = $('meter').value;
+    check($('#limit').textContent === '智能' && !$('#smart, #temp') && $('#policy').textContent.includes('浏览器临时缓存'),
+      '默认智能保留并启用浏览器临时缓存，设置中没有两个开关');
+    let frames = 0, dropped = 0;
+    live.getVideoPlaybackQuality = () => ({ totalVideoFrames: frames, droppedVideoFrames: dropped });
+    const compactVideo = encoder.compact;
+    let busy = 0, jobs = 0, maxBusy = 0, slowed = false;
+    encoder.compact = async (...args) => {
+      jobs++;
+      maxBusy = Math.max(maxBusy, ++busy);
+      slowed ||= args[3]?.slow();
+      try { return await compactVideo(...args); }
+      finally { busy--; }
+    };
+    check($('#minutes').value === '' && !$('#size').disabled && !$('#whole').checked,
+      '智能模式解除时长限制，保留容量上限');
+    $('#size').value = Math.ceil(used / 0.96 / 1e6);
+    $('button[type=submit]').click();
+    frames = 50;
+    dropped = 10;
+    $('#settings').click();
+    await wait(() => $('#economy').textContent.includes('暂缓压缩') && !busy);
+    const stoppedAt = jobs;
+    await new Promise(resolve => setTimeout(resolve, 550));
+    check(jobs === stoppedAt, '模拟掉帧 20% 时停止启动新任务');
+    await wait(() => $('#economy').textContent.includes('降速压缩') && slowed);
+    check(maxBusy === 1, '恢复后降速，编码始终串行');
+    delete live.getVideoPlaybackQuality;
+    await wait(() => $('meter').value < used - 0.5 * segment.size);
+    check($('#economy').textContent.includes('已节省') && +slider.min < 0.5, '先压缩普通历史，入场起点不变');
+    await wait(() => $('meter').value < used - 3 * (segment.size - compact.blob.size));
+    await wait(() => $('#economy').textContent.includes('临时缓存'));
+    const [name] = await localDatabases();
+    check(name && !$('#economy').textContent.includes('不可用'), '精简片段已交给本页临时缓存');
+    async function stored() {
+      const request = indexedDB.open(name);
+      await event(request, 'success');
+      const db = request.result;
+      const read = db.transaction('clips').objectStore('clips').getAll();
+      await event(read, 'success');
+      db.close();
+      return read.result;
+    }
+    const records = await stored();
+    check(records.length >= 2 && records.every(blob => blob instanceof Blob && blob.size < segment.size),
+      '临时缓存只写入较小的精简片段');
+    encoder.compact = compactVideo;
+    log('缓存 ' + used + ' → ' + $('meter').value);
+    $('button[type=button]').click();
+    seek(1);
+    await wait(() => !video.hidden && !video.paused && video.currentTime > 1);
+    check($('#status').textContent.includes('精简') && video.currentTime < 3, '可从压缩后的开头起播');
+    check(video.videoHeight === 720, '精简片段经解码为 720p');
+    $('#rate').value = 3;
+    $('#rate').dispatchEvent(new Event('change'));
+    await wait(() => video.currentTime > 14 && !video.hidden);
+    check($('#status').textContent.includes('原画') && video.playbackRate === 3, '三倍速从精简片段连续播入看点原画');
+    check(video.videoHeight === 1080, '看点前已恢复到实际 1080p 画面');
+    seek(31);
+    await wait(() => !video.paused && video.currentTime >= 31 && video.currentTime < 34 &&
+      $('#status').textContent !== '载入中…');
+    check($('#status').textContent.includes('原画'), '看点时间仍为原画');
+    seek(48);
+    await wait(() => video.currentTime >= 48 && !video.paused);
+    await wait(() => video.currentTime > 57 && !video.hidden);
+    check($('#status').textContent.includes('精简'), '离开看点后连续切回精简片段');
+    check(video.videoHeight === 720, '跨段后实际解码恢复到 720p');
+    $('#back').click();
+    seek(end - 25);
+    await wait(() => !video.hidden && !video.paused && video.currentTime >= end - 25);
+    check($('#status').textContent.includes('原画'), '近期内容保留原画');
+    $('#back').click();
+    $('#settings').click();
+    $('#size').value = 4;
+    $('button[type=submit]').click();
+    $('#settings').click();
+    check($('meter').value <= 4e6 && +slider.min > 60, '达到硬上限后正确释放两类分片');
+    await wait(async () => !(await stored()).length);
+    check(!$('#economy').textContent.includes('临时缓存'), '淘汰时同步清理临时记录与计数');
+    $('#size').value = 4000;
+    $('button[type=submit]').click();
+    live.removeAttribute('src');
+    live.load();
+    await wait(() => !host());
+    await wait(async () => !(await localDatabases()).length);
+    log('✓ 切流释放旧缓存库');
+    URL.revokeObjectURL(url);
+
+    // 独立音轨不参与压缩。用故障注入确认上一段失败不影响后续片段和播放。
+    const separate = new MediaSource();
+    const splitURL = URL.createObjectURL(separate);
+    live.src = splitURL;
+    await event(separate, 'sourceopen');
+    const vBuffer = separate.addSourceBuffer(videoType);
+    const aBuffer = separate.addSourceBuffer(audioType);
+    for (const [track, file] of [[vBuffer, picture], [aBuffer, sound]]) {
+      track.appendBuffer(await file.init.arrayBuffer());
+      await event(track, 'updateend');
+      let through = 0;
+      while (through < 110) {
+        track.timestampOffset = through;
+        track.appendBuffer(await file.segment.arrayBuffer());
+        await event(track, 'updateend');
+        const next = track.buffered.end(track.buffered.length - 1);
+        if (next <= through) throw new Error('分轨片段未推进');
+        through = next;
+      }
+    }
+    live.currentTime = 108;
+    await wait(() => +$('input[type=range]')?.max >= 108);
+    const original = encoder.compact;
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (...args) {
+      if (this.name === 'clips') throw new DOMException('模拟配额不足', 'QuotaExceededError');
+      return put.apply(this, args);
+    };
+    let attempts = 0;
+    encoder.compact = (...args) => {
+      if (++attempts === 1) throw new Error('模拟编码器失败');
+      return original(...args);
+    };
+    $('#settings').click();
+    const initialBytes = $('meter').value;
+    check($('#limit').textContent === '智能' && +$('input[type=range]').min < 0.5, '同页切流后智能模式仍启用，新流从开头开始');
+    $('#size').value = Math.ceil(initialBytes / 0.96 / 1e6);
+    $('button[type=submit]').click();
+    $('#settings').click();
+    await wait(() => attempts >= 3 && $('meter').value < initialBytes);
+    await wait(() => $('#economy').textContent.includes('临时缓存不可用'));
+    IDBObjectStore.prototype.put = put;
+    log('✓ 浏览器存储写入失败时继续在页内保留精简片段');
+    encoder.compact = original;
+    $('button[type=button]').click();
+    const bar = $('input[type=range]'), playing = $('video');
+    bar.value = 1;
+    bar.dispatchEvent(new Event('change'));
+    await wait(() => !playing.hidden && playing.currentTime > 1);
+    check($('#status').textContent.includes('原画') && playing.currentTime < 3, '编码失败的片段仍可按原画回看');
+    await wait(() => playing.currentTime > 6);
+    check($('#status').textContent.includes('精简') && playing.readyState >= 2, '独立音轨与精简视频可同时载入并连续播放');
+    $('#back').click();
+    $('#settings').click();
+    $('#size').value = 4000;
+    $('button[type=submit]').click();
+    live.removeAttribute('src');
+    live.load();
+    await wait(() => !host());
+    await wait(async () => !(await localDatabases()).length);
+    URL.revokeObjectURL(splitURL);
+
+    // 用 MP4 free box 模拟大码率短直播，保持默认 4 GB 上限。
+    const early = new MediaSource();
+    const earlyURL = URL.createObjectURL(early);
+    live.src = earlyURL;
+    await event(early, 'sourceopen');
+    const feed = early.addSourceBuffer(type);
+    feed.appendBuffer(await init.arrayBuffer());
+    await event(feed, 'updateend');
+    const padding = new DataView(new ArrayBuffer(2000000));
+    padding.setUint32(0, padding.byteLength);
+    padding.setUint32(4, 0x66726565);
+    const bytes = await new Blob([segment, padding]).arrayBuffer();
+    let cursor = 0;
+    for (let i = 0; i < 35; i++) {
+      feed.timestampOffset = cursor;
+      feed.appendBuffer(bytes);
+      await event(feed, 'updateend');
+      cursor = feed.buffered.end(feed.buffered.length - 1);
+      if (i % 8 === 7) {
+        live.currentTime = cursor - 2;
+        feed.remove(0, cursor - 10);
+        await event(feed, 'updateend');
+      }
+    }
+    live.currentTime = cursor - 2;
+    await wait(async () => (await localDatabases()).length > 0);
+    $('#settings').click();
+    await wait(() => $('#economy').textContent.includes('临时缓存'));
+    check($('meter').value < 35 * bytes.byteLength && $('meter').max === 4e9 &&
+      +$('input[type=range]').min < 0.5 && $('#economy').textContent.includes('已节省'),
+      '默认容量下无需操作，自动压缩并写入浏览器临时缓存，保留进房起点');
+    live.removeAttribute('src');
+    live.load();
+    await wait(() => !host());
+    await wait(async () => !(await localDatabases()).length);
+    URL.revokeObjectURL(earlyURL);
+    document.title = 'PASS';
+  }
+  document.querySelector('#start').onclick = e => {
+    e.target.disabled = true;
+    run().catch(error => { document.title = 'FAIL'; log(error.stack); }).finally(restore);
+  };
+</script>
