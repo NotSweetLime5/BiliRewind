@@ -1,0 +1,168 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>回放连续性</title>
+<div id="live-player" style="position:relative;width:800px;height:440px"><video muted playsinline></video></div>
+<pre></pre>
+<script>history.replaceState(null, '', '/1234');</script>
+<script src="/BiliRewind/archive.js"></script>
+<script src="/BiliRewind/rewind.js"></script>
+<script type="module">
+  const live = document.querySelector('video');
+  const host = () => document.querySelector('bili-rewind');
+  const $ = sel => host()?.shadowRoot.querySelector(sel);
+  const out = document.querySelector('pre');
+  const check = (ok, msg) => {
+    if (!ok) throw Error(msg);
+    out.textContent += '✓ ' + msg + '\n';
+  };
+  const once = (node, name) => new Promise(resolve => node.addEventListener(name, resolve, { once: true }));
+  async function wait(test) {
+    const until = performance.now() + 7500;
+    while (!test()) {
+      if (performance.now() > until) throw Error('等待超时 ' + test);
+      await new Promise(resolve => setTimeout(resolve, 40));
+    }
+  }
+  const type = 'video/mp4;codecs=avc1.42E01E';
+  async function record(width) {
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = width * 9 / 16;
+    const ctx = canvas.getContext('2d');
+    const stream = canvas.captureStream(15);
+    const recorder = new MediaRecorder(stream, { mimeType: type });
+    const data = once(recorder, 'dataavailable');
+    recorder.start();
+    for (let i = 0; i < 18; i++) {
+      ctx.fillStyle = width === 320 ? 'green' : 'blue';
+      ctx.fillRect(0, 0, width, canvas.height);
+      ctx.fillStyle = 'yellow';
+      ctx.fillRect(i * 12, 32, 32, 32);
+      await new Promise(resolve => setTimeout(resolve, 70));
+    }
+    recorder.stop();
+    stream.getTracks().forEach(track => track.stop());
+    const movie = await (await data).data.arrayBuffer();
+    const view = new DataView(movie);
+    let pos = 0;
+    while (view.getUint32(pos + 4) !== 0x6d6f6f66) pos += view.getUint32(pos);
+    return { init: movie.slice(0, pos), media: movie.slice(pos) };
+  }
+  async function connect(file, count) {
+    const previous = host();
+    const source = new MediaSource();
+    const url = URL.createObjectURL(source);
+    live.src = url;
+    await once(source, 'sourceopen');
+    const buffer = source.addSourceBuffer(type);
+    const write = async data => {
+      buffer.appendBuffer(data);
+      await once(buffer, 'updateend');
+    };
+    let end = 0;
+    const append = async (part, n, gap = 0, split = false) => {
+      end += gap;
+      for (let i = 0; i < n; i++) {
+        buffer.timestampOffset = end;
+        if (split && !i) {
+          const length = new DataView(part.media).getUint32(0);
+          await write(part.media.slice(0, length));
+          await write(part.media.slice(length));
+        } else await write(part.media);
+        end = buffer.buffered.end(buffer.buffered.length - 1);
+      }
+      live.currentTime = end - 0.2;
+      await wait(() => !!host() && !live.seeking);
+      return end;
+    };
+    await write(file.init);
+    await append(file, count);
+    await wait(() => host() && host() !== previous);
+    return {
+      get end() { return end; }, append, write,
+      async restart(part, n) {
+        buffer.remove(0, Infinity);
+        await once(buffer, 'updateend');
+        buffer.changeType(type);
+        end = 0;
+        await write(part.init);
+        return append(part, n);
+      },
+      async close() {
+        live.removeAttribute('src');
+        live.load();
+        await once(source, 'sourceclose');
+        URL.revokeObjectURL(url);
+      }
+    };
+  }
+  async function seek(time, width) {
+    const bar = $('input[type=range]');
+    bar.value = time;
+    bar.dispatchEvent(new Event('change'));
+    await wait(() => !$('video').hidden && !$('video').paused && $('video').videoWidth === width &&
+      $('#status').textContent !== '载入中…');
+  }
+  async function run() {
+    const [low, high] = await Promise.all([record(320), record(640)]);
+    const a = await connect(low, 5);
+    const boundary = a.end;
+    host().dispatchEvent(new CustomEvent('rewind-peak', { detail: JSON.stringify({ time: 2, title: '开场', count: 10 }) }));
+    await wait(() => $('#cards').childElementCount === 1);
+    await a.close();
+    await wait(() => $('#back')?.textContent === '等待重连');
+    await seek(1, 320);
+    check($('video').currentTime < 2, '断流等待期间可回看已收到的内容');
+    $('#back').click();
+    const b = await connect(high, 6);
+    await wait(() => +$('input').max > b.end - 0.6);
+    check(+$('input').max >= boundary + b.end - 0.5 && +$('input').min === 0, '同房间重连，媒体时间归零后仍保留开头');
+    check($('#cards').textContent.includes('开场'), '重连后保留看点');
+    await seek(1, 320);
+    check($('video').currentTime < 2, '能解码旧清晰度');
+    await seek(boundary - 1.2, 320);
+    $('#rate').value = 3;
+    $('#rate').dispatchEvent(new Event('change'));
+    await wait(() => $('video').videoWidth === 640 && $('video').currentTime > boundary + 0.2);
+    check($('video').playbackRate === 3, '跨清晰度自动续播并保留倍速');
+    $('#back').click();
+    const before = b.end + boundary;
+    await b.append(high, 5, 6);
+    await wait(() => +$('input').max > before + 8);
+    check($('input').style.getPropertyValue('--gaps').includes('gradient'), '进度条标记缺口');
+    await seek(before + 2, 640);
+    check($('video').currentTime >= before + 5.9, '拖进断流区后跳到下一段');
+    await seek(before - 1.1, 640);
+    await wait(() => $('video').currentTime >= before + 6.1);
+    check(!$('video').paused, '连续播放自动跨过断流区');
+    $('#back').click();
+    const previousEnd = b.end + boundary;
+    await b.write(low.init);
+    await b.append(low, 5, 0, true);
+    await wait(() => +$('input').max > previousEnd + 3);
+    check(Math.abs(+$('input').max - (b.end + boundary - 0.2)) < 0.1, '初始化后 moof 与 mdat 分开到达不会重复计入历史时长');
+    await seek(previousEnd + 1, 320);
+    await seek(before - 2, 640);
+    check($('video').videoWidth === 640, '同轨道二次初始化后前后画质均能回看');
+    $('#pause').click();
+    const saved = $('video').currentTime;
+    await b.close();
+    const c = await connect(low, 3);
+    await wait(() => !$('video').hidden && $('video').paused && Math.abs($('video').currentTime - saved) < 0.6);
+    check($('video').videoWidth === 640, '回看暂停期间重连，恢复原播放位置和暂停状态');
+    $('#back').click();
+    const tail = Number(host().dataset.base) + c.end;
+    await c.restart(high, 4);
+    await wait(() => +$('input').max > tail + 3);
+    await seek(tail + 1, 640);
+    await seek(tail - 2, 320);
+    check(Math.abs(Number(host().dataset.base) - tail) < 0.1, '清空播放器缓冲并重置时间后，新旧片段与看点仍在同一时间轴');
+    await c.close();
+    history.replaceState(null, '', '/4321');
+    const d = await connect(high, 2);
+    check(+$('input').max < d.end + 0.1 && !$('#cards').childElementCount, '换房不带入旧回放和看点');
+    await d.close();
+    document.title = 'PASS';
+  }
+  run().catch(e => { out.textContent += e.stack; document.title = 'FAIL'; });
+</script>

@@ -205,7 +205,7 @@
       nominate({ time: strongest.time, createdAt: recent[0].createdAt, count, lines });
     }
     const observer = new MutationObserver(records => {
-      const now = live.currentTime;
+      const now = live.currentTime + Number(host.dataset?.base || 0);
       if (now <= 0 || live.seeking || live.paused) return;
       finishSecond(now);
       const second = Math.floor(now);
@@ -231,7 +231,7 @@
     });
     function sync() {
       if (!host.isConnected) return disconnect();
-      const edge = live.currentTime;
+      const edge = live.currentTime + Number(host.dataset?.base || 0);
       const begin = Number(slider.min);
       finishSecond(edge);
       sample(edge);

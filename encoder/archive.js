@@ -28,9 +28,9 @@ function changed(a, b) {
   return false;
 }
 
-async function encodeVideo(track, source, end, cancelled, slow) {
+async function encodeVideo(track, source, end, cancelled, slow, ordinary) {
   const width = await track.getDisplayWidth(), height = await track.getDisplayHeight();
-  const scale = Math.min(1, 1280 / width, 720 / height);
+  const scale = Math.min(1, (ordinary ? 960 : 1280) / width, (ordinary ? 540 : 720) / height);
   const canvas = new OffscreenCanvas(2 * Math.round(width * scale / 2), 2 * Math.round(height * scale / 2));
   const context = canvas.getContext('2d', { alpha: false });
   const probe = new OffscreenCanvas(48, 27).getContext('2d', { willReadFrequently: true });
@@ -47,11 +47,11 @@ async function encodeVideo(track, source, end, cancelled, slow) {
       try {
         if (cancelled()) throw new Error('已取消');
         const time = sample.timestamp;
-        if (time - lastProbe < 1 / (slow() ? 12 : 24) - 0.001) continue;
+        if (time - lastProbe < 1 / (slow() ? 12 : ordinary ? 18 : 24) - 0.001) continue;
         lastProbe = time;
         sample.draw(probe, 0, 0, 48, 27);
         const pixels = probe.getImageData(0, 0, 48, 27).data;
-        if (kept && time - kept.timestamp < 0.24 && !changed(previous, pixels)) continue;
+        if (kept && time - kept.timestamp < (ordinary ? 0.42 : 0.24) && !changed(previous, pixels)) continue;
         if (kept) await emit(time);
         sample.draw(context, 0, 0, canvas.width, canvas.height);
         kept = new VideoSample(canvas, { timestamp: time });
@@ -88,7 +88,7 @@ async function copyAudio(track, source, cancelled) {
   source.close();
 }
 
-async function compact(init, parts, cancelled, { slow = () => false, tight = false } = {}) {
+async function compact(init, parts, cancelled, { slow = () => false, tight = false, ordinary = false } = {}) {
   const size = parts.reduce((n, part) => n + part.size, 0);
   if (size > maxInputBytes || cancelled()) return;
   const input = open(new Blob([init, ...parts]));
@@ -104,7 +104,8 @@ async function compact(init, parts, cancelled, { slow = () => false, tight = fal
     const target = new BufferTarget();
     output = new Output({ format: new Mp4OutputFormat({ fastStart: 'fragmented' }), target });
     // 目标码率不超过原输入平均码率的一半，低码率素材设置画质下限。
-    const ceiling = tight || slow() ? 560000 : 800000;
+    const constrained = tight || slow();
+    const ceiling = ordinary ? (constrained ? 400000 : 520000) : (constrained ? 560000 : 800000);
     const bitrate = Math.round(Math.max(320000, Math.min(ceiling, size * 4 / (end - start))));
     let written = 0;
     const stop = () => cancelled() || written >= Math.min(size, 3000000);
@@ -116,7 +117,7 @@ async function compact(init, parts, cancelled, { slow = () => false, tight = fal
     const copied = audio && new EncodedAudioPacketSource('aac');
     if (copied) output.addAudioTrack(copied);
     await output.start();
-    await Promise.all([encodeVideo(video, encoded, end, stop, slow), audio && copyAudio(audio, copied, stop)]);
+    await Promise.all([encodeVideo(video, encoded, end, stop, slow, ordinary), audio && copyAudio(audio, copied, stop)]);
     if (stop()) return;
     await output.finalize();
     if (target.buffer.byteLength >= size || cancelled()) return;

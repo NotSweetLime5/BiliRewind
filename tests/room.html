@@ -299,8 +299,9 @@
     check(+slider.min === 7173, '延长后继续累积新内容');
     live.removeAttribute('src');
     live.load();
+    history.replaceState(null, '', '/1235');
     await wait(() => !root());
-    check(!root(), '切流时卸载旧进度条');
+    check(!root(), '换房时卸载旧进度条');
     URL.revokeObjectURL(url);
 
     const other = new MediaSource();
@@ -313,7 +314,7 @@
     live.currentTime = 0.5;
     await wait(() => +root()?.querySelector('input').max === 0.5);
     check(+root().querySelector('input').min === 0, '新流从零开始，不混入上一个视频');
-    check(root().querySelector('#limit').textContent === '137分钟', '切流后保留设置');
+    check(root().querySelector('#limit').textContent === '137分钟', '换房后保留设置');
     // 在分片前加上合法的 MP4 free box，模拟单个分片大于空间上限。
     const padded = new Uint8Array(1e6 + segment.byteLength);
     new DataView(padded.buffer).setUint32(0, 1e6);

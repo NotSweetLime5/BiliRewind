@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "BiliRewind · 直播回看",
-  "version": "0.10.1",
+  "version": "0.12.0",
   "description": "在哔哩哔哩直播间回看进房后的画面，支持倍速、弹幕热力图和本地看点。可用自己的 API Key 自动筛选画面或弹幕触发的精彩时刻。",
   "permissions": ["storage"],
   "optional_host_permissions": ["https://*/*", "http://*/*"],

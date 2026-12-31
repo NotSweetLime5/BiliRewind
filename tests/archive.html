@@ -246,16 +246,19 @@
     const records = await stored();
     check(records.length >= 2 && records.every(blob => blob instanceof Blob && blob.size < segment.size),
       '临时缓存只写入较小的精简片段');
+    await wait(() => jobs >= 13 && !busy);
     encoder.compact = compactVideo;
     log('缓存 ' + used + ' → ' + $('meter').value);
     $('button[type=button]').click();
     seek(1);
     await wait(() => !video.hidden && !video.paused && video.currentTime > 1);
     check($('#status').textContent.includes('精简') && video.currentTime < 3, '可从压缩后的开头起播');
-    check(video.videoHeight === 720, '精简片段经解码为 720p');
+    check(video.videoHeight === 540, '普通历史精简为 540p');
     $('#rate').value = 3;
     $('#rate').dispatchEvent(new Event('change'));
     await wait(() => video.currentTime > 14 && !video.hidden);
+    check($('#status').textContent.includes('精简') && video.videoHeight === 720, '看点外围按 720p 连续播放');
+    await wait(() => video.currentTime > 27 && !video.hidden);
     check($('#status').textContent.includes('原画') && video.playbackRate === 3, '三倍速从精简片段连续播入看点原画');
     check(video.videoHeight === 1080, '看点前已恢复到实际 1080p 画面');
     seek(31);
@@ -263,10 +266,11 @@
       $('#status').textContent !== '载入中…');
     check($('#status').textContent.includes('原画'), '看点时间仍为原画');
     seek(48);
-    await wait(() => video.currentTime >= 48 && !video.paused);
-    await wait(() => video.currentTime > 57 && !video.hidden);
+    await wait(() => video.currentTime >= 48.4 && video.currentTime < 51 && !video.paused && $('#status').textContent !== '载入中…');
+    check(video.videoHeight === 720, '离开看点核心后回到 720p');
+    await wait(() => video.currentTime > 61 && !video.hidden);
     check($('#status').textContent.includes('精简'), '离开看点后连续切回精简片段');
-    check(video.videoHeight === 720, '跨段后实际解码恢复到 720p');
+    check(video.videoHeight === 540, '跨段后实际解码恢复到 540p');
     $('#back').click();
     seek(end - 25);
     await wait(() => !video.hidden && !video.paused && video.currentTime >= end - 25);
@@ -283,9 +287,10 @@
     $('button[type=submit]').click();
     live.removeAttribute('src');
     live.load();
+    history.replaceState(null, '', '/5679');
     await wait(() => !host());
     await wait(async () => !(await localDatabases()).length);
-    log('✓ 切流释放旧缓存库');
+    log('✓ 换房释放旧缓存库');
     URL.revokeObjectURL(url);
 
     // 独立音轨不参与压缩。用故障注入确认上一段失败不影响后续片段和播放。
@@ -323,7 +328,7 @@
     };
     $('#settings').click();
     const initialBytes = $('meter').value;
-    check($('#limit').textContent === '智能' && +$('input[type=range]').min < 0.5, '同页切流后智能模式仍启用，新流从开头开始');
+    check($('#limit').textContent === '智能' && +$('input[type=range]').min < 0.5, '同页换房后智能模式仍启用，新流从开头开始');
     $('#size').value = Math.ceil(initialBytes / 0.96 / 1e6);
     $('button[type=submit]').click();
     $('#settings').click();
@@ -346,6 +351,7 @@
     $('button[type=submit]').click();
     live.removeAttribute('src');
     live.load();
+    history.replaceState(null, '', '/5680');
     await wait(() => !host());
     await wait(async () => !(await localDatabases()).length);
     URL.revokeObjectURL(splitURL);
@@ -381,8 +387,63 @@
     check($('meter').value < 35 * bytes.byteLength && $('meter').max === 4e9 &&
       +$('input[type=range]').min < 0.5 && $('#economy').textContent.includes('已节省'),
       '默认容量下无需操作，自动压缩并写入浏览器临时缓存，保留进房起点');
+    // 连续看点覆盖全部历史。换播放器后旧流仍参与分级，且全房间共用一笔原画预算。
+    const [dbName] = await localDatabases();
+    const initialUsed = $('meter').value;
+    for (let time = 10; time < cursor; time += 6) {
+      host().dispatchEvent(new CustomEvent('rewind-peak', { detail: JSON.stringify({
+        time, count: 8, title: '密集看点', ai: time === 64 ? { title: '关键反超' } : null
+      }) }));
+    }
     live.removeAttribute('src');
     live.load();
+    await wait(() => $('#back')?.textContent === '等待重连');
+    const reconnect = new MediaSource();
+    const reconnectURL = URL.createObjectURL(reconnect);
+    live.src = reconnectURL;
+    await event(reconnect, 'sourceopen');
+    const again = reconnect.addSourceBuffer(type);
+    again.appendBuffer(await init.arrayBuffer());
+    await event(again, 'updateend');
+    let length = 0;
+    for (let i = 0; i < 16; i++) {
+      again.timestampOffset = length;
+      again.appendBuffer(bytes);
+      await event(again, 'updateend');
+      length = again.buffered.end(again.buffered.length - 1);
+    }
+    live.currentTime = length - 1;
+    await wait(() => +$('input[type=range]')?.max > cursor + length - 2);
+    $('#settings').click();
+    await wait(() => $('#economy').textContent.includes('看点原画'));
+    await wait(() => $('meter').value < initialUsed + 6 * bytes.byteLength);
+    const pinned = Number($('#economy').textContent.match(/看点原画 ([\d.]+) MB/)?.[1]);
+    const dbs = await localDatabases();
+    check(pinned > 0 && pinned <= (navigator.deviceMemory <= 4 ? 16 : 32) && +$('input[type=range]').min < 0.5,
+      '密集看点仍能压缩旧流且共享原画预算，实际保留 ' + pinned + ' MB');
+    check(dbs.length === 1 && dbs[0] === dbName, '重连后复用同一个浏览器临时缓存库');
+    $('button[type=button]').click();
+    const review = time => {
+      $('input[type=range]').value = time;
+      $('input[type=range]').dispatchEvent(new Event('change'));
+    };
+    review(1);
+    await wait(() => !$('video').hidden && $('video').currentTime >= 1);
+    check($('#status').textContent.includes('精简') && $('video').videoHeight === 540, '能读回重连前已转存的精简画面');
+    review(64);
+    await wait(() => $('video').currentTime >= 64.2 && $('#status').textContent.includes('原画'));
+    check($('video').videoHeight === 1080, '密集看点中优先保留 AI 确认的原画');
+    $('#back').click();
+    $('#settings').click();
+    $('#size').value = 9;
+    $('button[type=submit]').click();
+    $('#settings').click();
+    check($('meter').value <= 9e6 && +$('input[type=range]').min > cursor && !$('#cards').childElementCount,
+      '多次重连的原画和精简片段共用硬上限，淘汰旧流时移除对应看点');
+    live.removeAttribute('src');
+    live.load();
+    URL.revokeObjectURL(reconnectURL);
+    history.replaceState(null, '', '/5681');
     await wait(() => !host());
     await wait(async () => !(await localDatabases()).length);
     URL.revokeObjectURL(earlyURL);
