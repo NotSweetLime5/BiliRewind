@@ -1,0 +1,315 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>短分片压缩与回看</title>
+<div id="live-player" style="position:relative;width:820px;height:450px"><video muted playsinline></video></div>
+<pre></pre>
+<script>
+  const pressureTest = location.search === '?pressure';
+  const codecTest = location.search === '?codecs';
+  history.replaceState(null, '', '/2345');
+  const keys = ['bili-rewind.cacheMB', 'bili-rewind.smartMinutes'];
+  const saved = keys.map(k => localStorage.getItem(k));
+  const restore = () => keys.forEach((k, i) => saved[i] == null ? localStorage.removeItem(k) : localStorage.setItem(k, saved[i]));
+  keys.forEach(k => localStorage.removeItem(k));
+</script>
+<script src="/BiliRewind/archive.js"></script>
+<script>const encoder = window.__biliRewindArchive;</script>
+<script src="/BiliRewind/rewind.js"></script>
+<script>restore();</script>
+<script type="module">
+  import { CanvasSource, Output, BufferTarget, Mp4OutputFormat, Input, BlobSource, MP4,
+    VideoSampleSink, canEncodeVideo } from '/encoder/node_modules/mediabunny/dist/bundles/mediabunny.min.mjs';
+
+  const log = line => document.querySelector('pre').textContent += line + '\n';
+  const check = (ok, message) => {
+    if (!ok) throw Error(message);
+    log('✓ ' + message);
+  };
+  const event = (el, type) => new Promise(resolve => el.addEventListener(type, resolve, { once: true }));
+  async function wait(fn) {
+    const until = performance.now() + 20000;
+    while (!fn()) {
+      if (performance.now() > until) throw Error('超时 ' + fn);
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+  }
+
+  // 连续时间戳，逐秒一个独立片段，前两秒静止，接下来四秒平移。
+  async function fixture(scenes = false, keyFrameInterval = 1, codec = 'avc') {
+    const canvas = new OffscreenCanvas(1280, 720);
+    const ctx = canvas.getContext('2d');
+    const pattern = new OffscreenCanvas(1920, 720);
+    const g = pattern.getContext('2d');
+    for (let i = 0; i < 6000; i++) {
+      g.fillStyle = 'hsl(' + (i * 31 % 360) + ' 50% 40%)';
+      g.fillRect(i * 457 % 1920, (i * 79 + i * i) % 720, 31, 25);
+    }
+    const target = new BufferTarget();
+    const output = new Output({ target, format: new Mp4OutputFormat({ fastStart: 'fragmented', minimumFragmentDuration: 0.5 }) });
+    const source = new CanvasSource(canvas, { codec, bitrate: 4000000, keyFrameInterval, latencyMode: 'quality' });
+    output.addVideoTrack(source, { frameRate: 30 });
+    await output.start();
+    for (let i = 0; i < 180; i++) {
+      const move = Math.max(0, i - (scenes ? 120 : 60));
+      ctx.drawImage(pattern, -move * 5, 0);
+      ctx.fillStyle = '#121521';
+      ctx.fillRect(0, 0, 1280, 60);
+      ctx.fillStyle = 'white';
+      ctx.font = 'bold 30px sans-serif';
+      ctx.fillText(move ? 'SCORE   2 – 1' : 'SCORE   1 – 1', 24, 41);
+      ctx.fillRect(200 + move * 6, 300, 30, 90);
+      if (scenes) {
+        // 两个静止刷新点之间，只有一个小数字短暂出现，随后是局部运动和全屏平移。
+        ctx.font = 'bold 24px monospace';
+        if (i >= 21 && i < 32) ctx.fillText('8', 304, 40);
+        if (i >= 60 && i < 120) ctx.fillRect(320 + (i - 60) * 9, 360, 120, 80);
+      }
+      await source.add(i / 30, 1 / 30);
+    }
+    await output.finalize();
+    const view = new DataView(target.buffer);
+    const offsets = [];
+    for (let i = 0; i < view.byteLength; i += view.getUint32(i)) {
+      if (view.getUint32(i + 4) === 0x6d6f6f66) offsets.push(i);
+    }
+    // 文件尾的随机访问索引使用整份文件的绝对偏移，直播分片不携带它。
+    let tail = view.byteLength;
+    if (view.getUint32(tail - 12) === 0x6d66726f) tail -= view.getUint32(tail - 4);
+    const parts = offsets.map((pos, i) => target.buffer.slice(pos, offsets[i + 1] ?? tail));
+    return { init: target.buffer.slice(0, offsets[0]), parts };
+  }
+
+  async function checkCodecs() {
+    for (const codec of ['av1', 'hevc']) {
+      if (!await canEncodeVideo(codec, { width: 1280, height: 720, bitrate: 4000000 })) {
+        log('跳过，浏览器无法生成 ' + codec + ' 测试素材');
+        continue;
+      }
+      const { init, parts } = await fixture(false, 6, codec);
+      const clip = await encoder.compact(new Blob([init]), parts.map(p => new Blob([p])), () => false,
+        { ordinary: true, paused: () => false, slow: () => false, pacing: () => false });
+      check(clip?.type.includes('avc1') && Math.abs(clip.duration - 6) < 0.01, codec + ' 压缩为等时长的 AVC 片段');
+      const input = new Input({ source: new BlobSource(clip.blob), formats: [MP4] });
+      const sink = new VideoSampleSink(await input.getPrimaryVideoTrack());
+      const last = await sink.getSample(5.9);
+      check(last && last.timestamp > 5.6, codec + ' 转码结果能解码到末尾');
+      last.close();
+      input.dispose();
+    }
+    document.title = 'PASS';
+  }
+
+  async function checkScenes() {
+    const { init, parts } = await fixture(true);
+    const encode = options => encoder.compact(new Blob([init]), parts.map(p => new Blob([p])), () => false,
+      { ordinary: true, joined: true, ...options });
+    const normal = await encode({});
+    const tight = await encode({ economy: 1 });
+    const input = new Input({ source: new BlobSource(normal.blob), formats: [MP4] });
+    const video = await input.getPrimaryVideoTrack();
+    const ctx = new OffscreenCanvas(960, 540).getContext('2d', { willReadFrequently: true });
+    const times = [];
+    let digit = 0, delay = Infinity;
+    for await (const sample of new VideoSampleSink(video).samples()) {
+      const t = sample.timestamp;
+      times.push(t);
+      if (t >= 0.7 && t < 32 / 30) {
+        sample.draw(ctx, 0, 0, 960, 540);
+        const pixels = ctx.getImageData(226, 10, 16, 24).data;
+        let white = 0;
+        for (let i = 0; i < pixels.length; i += 4) if (pixels[i] > 160) white++;
+        if (white > 24) delay = Math.min(delay, t - 0.7);
+        digit = Math.max(digit, white);
+      }
+      sample.close();
+    }
+    input.dispose();
+    const counts = [0, 2, 4].map(start => times.filter(t => t >= start && t < start + 2).length);
+    log(JSON.stringify({ counts, digit, delayMs: Math.round(delay * 1000), normal: normal.blob.size, tight: tight.blob.size }));
+    check(delay < 0.2, '静止时出现的小数字在 200 毫秒内可辨，未被跳过');
+    check(counts[0] <= 6 && counts[1] >= 16 && counts[2] > counts[1] && counts[2] >= 32,
+      '静止、局部运动和大幅运动按需提高保留帧数');
+    check(tight.blob.size < normal.blob.size && tight.duration === normal.duration, '同一场景在空间紧张时缩减体积，时长保持一致');
+  }
+
+  async function checkSingle() {
+    const { init, parts } = await fixture(false, 6);
+    const support = VideoEncoder.isConfigSupported;
+    const encode = () => encoder.compact(new Blob([init]), parts.map(p => new Blob([p])), () => false,
+      { ordinary: true, economy: 1 });
+    const single = await encode();
+    try {
+      VideoEncoder.isConfigSupported = config => config.bitrateMode === 'quantizer'
+        ? Promise.resolve({ supported: false, config }) : support.call(VideoEncoder, config);
+      const fallback = await encode();
+      log(JSON.stringify({ single: single.blob.size, fallback: fallback.blob.size }));
+      check(parts.length === 1 && single.duration === 6 && fallback.duration === 6, '六秒长关键帧组在常规和回退模式下均可完整压缩');
+      check(Math.max(single.blob.size, fallback.blob.size) <= 356000, '空间紧张时长运动样本也能控制在短片合并的预算内');
+    } finally {
+      VideoEncoder.isConfigSupported = support;
+    }
+  }
+
+  async function checkPressure(live, $) {
+    let frames = 0, dropped = 0, spikes = 0, finished = false, blockedAt;
+    const calls = [], compact = encoder.compact;
+    let workers = 0, written = 0;
+    const Worker = window.Worker;
+    window.Worker = class extends Worker {
+      constructor(...args) {
+        super(...args);
+        workers++;
+        this.addEventListener('message', e => { if (e.data.clip) written++; });
+      }
+    };
+    live.getVideoPlaybackQuality = () => {
+      frames += 30;
+      if (spikes > 0) {
+        dropped += 6;
+        spikes--;
+      }
+      return { totalVideoFrames: frames, droppedVideoFrames: dropped };
+    };
+    encoder.compact = async (...args) => {
+      calls.push(args[1][0]);
+      if (calls.length === 1) spikes = 1;
+      if (calls.length === 2) {
+        blockedAt = performance.now();
+        spikes = 40;
+      }
+      if (calls.length === 3 || calls.length === 4) {
+        const bar = $('input');
+        bar.dispatchEvent(new Event('pointerdown'));
+        const interrupted = args[2]();
+        bar.dispatchEvent(new Event('pointercancel'));
+        if (interrupted) throw new Error('模拟反复拖动');
+      }
+      const result = await compact(...args);
+      if (calls.length === 1 && result) finished = true;
+      return result;
+    };
+    $('#settings').click();
+    const before = $('meter').value;
+    $('#size').value = Math.ceil(before / 0.96 / 1e6);
+    $('button[type=submit]').click();
+    $('#settings').click();
+    await wait(() => $('#economy').textContent.includes('暂缓压缩'));
+    await wait(() => calls.length > 1 || finished);
+    check(finished && calls[0] !== calls[1], '短时掉帧后同一任务续做，不重新解码首帧');
+    await wait(() => $('meter').value < before);
+    check(+$('input').min === 0, '续做完成后仍保留进房起点');
+    await wait(() => calls.length >= 3);
+    check(calls[1] !== calls[2] && performance.now() - blockedAt >= 13000,
+      '持续过载时放弃该组，留出冷却时间再处理其他片段');
+    await wait(() => calls.length >= 5);
+    check(calls[2] === calls[3] && calls[4] !== calls[3], '反复拖动最多重试一次，后续片段仍有机会压缩');
+    const after = $('meter').value;
+    await wait(() => $('meter').value < after);
+    check(+$('input').min === 0, '过载恢复后继续节省空间，未清理被中断的原片');
+    check(workers >= 1 && written >= 2, '独立 Worker 在过载前后各提交有效片段');
+    window.Worker = Worker;
+    document.title = 'PASS';
+  }
+
+  async function run() {
+    if (codecTest) return checkCodecs();
+    if (!pressureTest) {
+      await checkScenes();
+      await checkSingle();
+    }
+    const { init, parts } = await fixture();
+    check(parts.length === 6, '使用 6 个同偏移、独立解码的短分片');
+    const source = new MediaSource(), live = document.querySelector('video');
+    live.src = URL.createObjectURL(source);
+    await event(source, 'sourceopen');
+    const buffer = source.addSourceBuffer('video/mp4;codecs=avc1.640028');
+    const write = async data => { buffer.appendBuffer(data); await event(buffer, 'updateend'); };
+    await write(init);
+    for (let i = 0; i < 9; i++) {
+      buffer.timestampOffset = i * 6;
+      for (const part of parts) await write(part);
+    }
+    live.currentTime = 53;
+    const host = () => document.querySelector('bili-rewind');
+    const $ = sel => host()?.shadowRoot.querySelector(sel);
+    await wait(() => +$('input')?.max >= 52.9);
+    if (pressureTest) return checkPressure(live, $);
+    const results = [];
+    const compact = encoder.compact;
+    let done = 0, rejected = false;
+    const retries = [], budgets = [];
+    encoder.compact = async (...args) => {
+      budgets.push(args[3].economy);
+      if (done === 6 && args[3].joined && !rejected) {
+        rejected = true;
+        return; // 模拟合并后不满足体积或时间校验。
+      }
+      if (rejected && done < 12) retries.push(args[1].length);
+      const clip = await compact(...args);
+      if (clip) {
+        if (done < 6) results.push(clip.blob);
+        done += args[1].length;
+      }
+      return clip;
+    };
+    $('#settings').click();
+    const before = $('meter').value;
+    check($('#forecast')?.textContent.includes('预计可保留'), '收到足够媒体后按实际码率给出容量预估');
+    $('#minutes').value = 1;
+    $('button[type=submit]').click();
+    $('#settings').click();
+    check($('#forecast').textContent.includes('约 1 分钟'), '可保留时长预估不超过用户设置');
+    $('#minutes').value = '';
+    $('#size').value = Math.ceil(before / 0.96 / 1e6);
+    $('button[type=submit]').click();
+    $('#settings').click();
+    const initial = $('#forecast').textContent;
+    await wait(() => done >= 6);
+    const times = [];
+    let elapsed = 0;
+    for (const blob of results) {
+      const input = new Input({ source: new BlobSource(blob), formats: [MP4] });
+      const track = await input.getPrimaryVideoTrack();
+      const start = await track.getFirstTimestamp();
+      for await (const sample of new VideoSampleSink(track).samples()) {
+        times.push(elapsed + sample.timestamp - start);
+        sample.close();
+      }
+      elapsed += await track.computeDuration() - start;
+      input.dispose();
+    }
+    const motion = times.filter(t => t >= 2.3 && t < 5.9);
+    const gap = Math.max(...motion.slice(1).map((t, i) => t - motion[i]));
+    log(JSON.stringify({ groups: results.length, bytes: results.reduce((n, b) => n + b.size, 0),
+      frames: motion.length, fps: (motion.length / 3.6).toFixed(1), maxGapMs: Math.round(gap * 1000), elapsed }));
+    check(Math.abs(elapsed - 6) < 0.01, '合并前后时长一致');
+    check(results.length <= 2, '减少重复初始化和额外关键帧');
+    check(motion.length >= 40 && gap < 0.14, '普通历史的运动部分达到 11 fps 以上且无长时间停帧');
+    await wait(() => done >= 18);
+    check(rejected && retries.length === 6 && retries.every(n => n === 1), '合并失败后逐段处理，同一段不重复参与失败的合并');
+    await wait(() => $('#forecast').textContent.includes('分钟'));
+    const adjusted = $('#forecast').textContent;
+    log(initial + ' → ' + adjusted);
+    check(initial.endsWith('秒') && adjusted.includes('约 1 分钟'),
+      '只压完约三分之一时，预估超过原始时长，但不能把短时压缩率外推到两分钟以上');
+    check(budgets[0] === 1 && budgets.some(level => level < 1), '可保留时长增长后，自动放宽新片段的压缩预算');
+    $('button[type=button]').click();
+    const slider = $('input'), video = $('video');
+    slider.value = 13;
+    slider.dispatchEvent(new Event('change'));
+    await wait(() => !video.hidden && !video.paused && video.currentTime >= 13);
+    check(video.buffered.start(0) >= 11.9 && video.videoHeight === 540, '直接从目标精简段解码，无需加载更早的片段');
+    check($('#status').textContent.includes('540p'), '回看时显示实际精简分辨率');
+    $('#rate').value = 3;
+    $('#rate').dispatchEvent(new Event('change'));
+    await wait(() => video.currentTime > 19);
+    check(!video.paused && video.playbackRate === 3, '三倍速连续播放跨过合并边界');
+    $('#back').click();
+    $('#settings').click();
+    $('#size').value = 3;
+    $('button[type=submit]').click();
+    check(+slider.min > 18 && !slider.disabled, '容量缩小时成组释放旧缓存');
+    document.title = 'PASS';
+  }
+  run().catch(e => { log(e.stack); document.title = 'FAIL'; }).finally(restore);
+</script>

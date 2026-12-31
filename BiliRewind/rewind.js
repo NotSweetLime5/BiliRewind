@@ -18,7 +18,7 @@
   let smartMinutes = null;
   let maxMB = DEFAULT_MB;
   let whole = false;
-  const RAW_TARGET = (navigator.deviceMemory <= 4 ? 48 : 96) * MB;
+  const RAW_TARGET = (navigator.deviceMemory <= 4 ? 32 : 64) * MB;
   try {
     const saved = Number(localStorage.getItem(MINUTES_KEY));
     if (validMinutes(saved)) rollingMinutes = saved;
@@ -38,6 +38,12 @@
   function formatSize(bytes) {
     if (bytes >= 1000 * MB) return (bytes / (1000 * MB)).toFixed(2) + ' GB';
     return (bytes / MB).toFixed(1) + ' MB';
+  }
+  function formatEstimate(seconds) {
+    if (seconds < 60) return Math.floor(seconds) + ' 秒';
+    const minutes = Math.floor(seconds / 60);
+    if (minutes < 60) return minutes + ' 分钟';
+    return Math.floor(minutes / 60) + ' 小时' + (minutes % 60 ? ' ' + minutes % 60 + ' 分钟' : '');
   }
 
   const cacheBytes = tracks => tracks.reduce((n, t) => n + t.bytes, 0);
@@ -80,13 +86,21 @@
       }).catch(() => {});
     }
 
-    async run(method, ...args) {
+    // 同一段的分轨数据一起提交，任一写入失败就完整保留页内副本。
+    async run(method, entries) {
       await this.ready;
       return new Promise((resolve, reject) => {
         const tx = this.db.transaction('clips', method === 'get' ? 'readonly' : 'readwrite');
-        const request = tx.objectStore('clips')[method](...args);
-        tx.oncomplete = () => resolve(request.result);
+        const store = tx.objectStore('clips');
         tx.onabort = () => reject(tx.error);
+        try {
+          const requests = entries.map(entry => method === 'put'
+            ? store.put(entry.part.blob, entry.key) : store[method](entry));
+          tx.oncomplete = () => resolve(method === 'get' ? requests.map(r => r.result) : undefined);
+        } catch (error) {
+          tx.abort();
+          reject(error);
+        }
       });
     }
 
@@ -121,7 +135,7 @@
     for (const track of tracks) {
       if (track.deleteThrough != null) {
         const store = track.store;
-        store.run('delete', IDBKeyRange.bound([track.id, 0], [track.id, track.deleteThrough])).catch(() => {
+        store.run('delete', [IDBKeyRange.bound([track.id, 0], [track.id, track.deleteThrough])]).catch(() => {
           if (store === track.store) track.storeError = true;
         });
         track.deleteThrough = null;
@@ -142,11 +156,12 @@
 
   // B 站可能将 ftyp、moov、moof、mdat 分别交给 appendBuffer。
   // 单独保留初始化段，后续只按媒体时间保存可滚动淘汰的分片。
+  const compactable = mime => /^video\/mp4/i.test(mime) && /avc[13]|av01|hvc1|hev1/i.test(mime);
   class Track {
     constructor(buffer, type, stream) {
       this.id = ++trackId;
       this.type = type;
-      this.canCompact = !!(archive && /^video\/mp4/i.test(type) && /avc[13]/i.test(type) &&
+      this.canCompact = !!(archive && compactable(type) &&
         window.VideoEncoder && window.VideoDecoder && window.OffscreenCanvas && window.SourceBuffer?.prototype.changeType);
       this.next = 0;
       this.reset();
@@ -185,6 +200,20 @@
         this.arrival ??= { time, start, duration: end + this.base - start };
         this.lastReceived = time;
         this.end = end + this.base;
+        // 按媒体时长加权估算最近约 12 秒的来流速度，和分片大小、网络突发无关。
+        const duration = this.end - start;
+        const decay = Math.max(0, 1 - duration / 12);
+        this.recentBytes = this.recentBytes * decay + blob.size;
+        this.recentSeconds = this.recentSeconds * decay + duration;
+        // 以新到的媒体时长衰减过去约一分钟的压缩结果。停编或跟不上来流时，
+        // 未处理的输入也计入分母，不能假定每一段都能按成功样本的比例压缩。
+        const stats = this.compression;
+        if (stats) {
+          const keep = Math.exp(-duration / 60);
+          stats.incoming = stats.incoming * keep + blob.size;
+          stats.processed *= keep;
+          stats.saved *= keep;
+        }
         this.parts.push({
           id: this.next++, start, end: this.end, init: this.init, mime: this.type,
           offset: this.offset + this.base, blob, size: blob.size
@@ -216,7 +245,7 @@
 
     reset() {
       if (this.tempBytes && this.store && !this.store.closed) {
-        this.store.run('delete', IDBKeyRange.bound([this.id, 0], [this.id, this.next])).catch(() => {});
+        this.store.run('delete', [IDBKeyRange.bound([this.id, 0], [this.id, this.next])]).catch(() => {});
       }
       this.store = null;
       this.deleteThrough = null;
@@ -228,6 +257,8 @@
       this.pending = [];
       this.init = null;
       this.cursor = this.next;
+      this.compression = null;
+      this.recentBytes = this.recentSeconds = 0;
       this.head = this.bytes = this.saved = this.compactBytes = this.tempBytes = 0;
       this.pendingBytes = this.end = 0;
     }
@@ -236,24 +267,62 @@
       return this.parts[this.head];
     }
 
-    async moveToTemp(clip) {
+    // 精简组只在起点留一条记录。二分时回到组头，避免长直播每次拖动都从头查找。
+    partAt(time) {
+      let lo = this.head, hi = this.parts.length;
+      while (lo < hi) {
+        let mid = (lo + hi) >>> 1;
+        while (mid > lo && !this.parts[mid]) mid--;
+        const part = this.parts[mid];
+        if (part.end <= time) lo = mid + (part.span || 1);
+        else hi = mid;
+      }
+      return this.parts[lo];
+    }
+
+    // 独立音轨没有视频压缩留下的空槽。用分片中点匹配精简段，避免音画边界
+    // 略微错开时反复写入同一份 AAC，也不需要重新编码音频。
+    audioFor(clip) {
+      const midpoint = p => (p.start + p.end) / 2;
+      let lo = this.head, hi = this.parts.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (midpoint(this.parts[mid]) < clip.start) lo = mid + 1;
+        else hi = mid;
+      }
+      const result = [];
+      for (let i = lo; i < this.parts.length && midpoint(this.parts[i]) < clip.end; i++) {
+        const part = this.parts[i];
+        if (!part.temp && /^audio\/mp4/i.test(part.mime)) {
+          result.push({ track: this, part, key: [this.id, part.id] });
+        }
+      }
+      return result;
+    }
+
+    async moveToTemp(clip, audio) {
       let store = this.store;
       try {
         if (!store) {
           room.store ??= new TempClips();
           store = this.store = room.store;
         }
-        const key = [this.id, clip.id];
-        await store.run('put', clip.blob, key);
+        const records = [{ track: this, part: clip, key: [this.id, clip.id] }];
+        if (audio) records.push(...audio.audioFor(clip));
+        await store.run('put', records);
         if (store.closed) return;
-        if (store !== this.store || whole || !this.first || clip.id < this.first.id) {
-          await store.run('delete', key);
-          return;
+        const expired = [];
+        for (const { track, part, key } of records) {
+          if (whole || !track.first || part.id < track.first.id) {
+            expired.push(key);
+            continue;
+          }
+          track.store = store;
+          part.temp = true;
+          part.blob = null;
+          track.tempBytes += part.size;
         }
-        // 事务提交前一直可以用原来的 Blob 播放。
-        clip.temp = true;
-        clip.blob = null;
-        this.tempBytes += clip.size;
+        if (expired.length) await store.run('delete', expired);
       } catch {
         if (store === this.store) this.storeError = true;
       }
@@ -291,6 +360,8 @@
         if (name === 'moov') {
           this.pending = [];
           this.pendingBytes = 0;
+          this.compression = null;
+          this.recentBytes = this.recentSeconds = 0;
           this.init = new Blob([this.header || new Uint8Array(), view.subarray(i, i + size)]);
           i += size;
           if (i === view.length) return;
@@ -335,7 +406,7 @@
 
   // 回看用独立的 MediaSource。只送入播放点附近的一小段，避免让浏览器
   // 的解码缓冲区承担整场缓存，也不会改变直播播放器自己的播放位置。
-  function replay(video, range, target, onReady, onFailed) {
+  function replay(video, range, target, paused, onReady, onFailed) {
     const { tracks } = range.stream;
     const source = new MediaSource();
     const url = createURL(source);
@@ -344,25 +415,31 @@
     const feeds = [];
     const fail = () => { if (!stopped) onFailed(); };
     const timeout = setTimeout(fail, 10000);
+    function ready() {
+      if (stopped) return;
+      clearTimeout(timeout);
+      onReady();
+    }
 
     function checkReady() {
-      if (started || stopped) return;
+      // 分轨时视频可能先就绪。元数据到达前定位会被浏览器重置为零。
+      if (started || stopped || video.readyState === 0) return;
       const ranges = video.buffered;
       for (let i = 0; i < ranges.length; i++) {
         if (ranges.end(i) <= target + 0.1) continue;
         started = true;
+        if (paused) video.addEventListener('seeked', ready, { once: true });
         video.currentTime = Math.max(target, ranges.start(i));
-        video.play().then(() => {
-          if (stopped) return;
-          clearTimeout(timeout);
-          onReady();
-        }, fail);
+        if (!paused) video.play().then(ready, fail);
         return;
       }
     }
 
     function feed(track) {
-      const start = track.parts.find(p => p && p.end > Math.max(range.start, target - PREROLL));
+      const hit = track.partAt(target);
+      // 精简片段从关键帧开始，可以跳过前面无关的临时缓存读取。
+      const preroll = /^audio\/mp4/i.test(track.type) && /mp4a/i.test(track.type) ? 0.25 : PREROLL;
+      const start = hit?.type || hit?.key ? hit : track.partAt(Math.max(range.start, target - preroll));
       let activeType = start.type || start.mime, activeInit;
       const buffer = source.addSourceBuffer(activeType);
       let next = start.id, through = start.start;
@@ -383,7 +460,7 @@
           const part = track.parts[first];
           const ahead = now + clamp(3 * video.playbackRate, 3, 8);
           if (!part || part.start > ahead || part.start > through + TOLERANCE) return;
-          const batch = [];
+          const batch = [], keys = [], slots = [];
           // 精简段自带初始化信息。切回原画时恢复原始解码配置，音频分轨不受影响。
           const type = part.type || part.mime;
           if (type !== activeType) {
@@ -398,11 +475,22 @@
             const item = track.parts[i];
             if (i !== first && (compact || item.type || item.init !== part.init || item.start > through + TOLERANCE)) break;
             if (item.offset !== part.offset || item.start > ahead || (count && bytes + item.size > MB)) break;
-            batch.push(item.temp ? await track.store.run('get', [track.id, item.id]) : item.blob);
+            if (item.temp) {
+              keys.push([track.id, item.id]);
+              slots.push(batch.length);
+            }
+            batch.push(item.blob);
             through = item.end;
             bytes += item.size;
             count += item.span || 1;
             if (compact) break;
+          }
+          if (keys.length) {
+            const blobs = await track.store.run('get', keys);
+            for (let i = 0; i < blobs.length; i++) {
+              if (!blobs[i]) return fail();
+              batch[slots[i]] = blobs[i];
+            }
           }
           if (stopped) return;
           const data = await (batch.length === 1 ? batch[0] : new Blob(batch)).arrayBuffer();
@@ -429,6 +517,7 @@
       if (stopped) return;
       try { tracks.forEach(feed); } catch { fail(); }
     }, { once: true });
+    video.addEventListener('loadedmetadata', checkReady);
     video.addEventListener('error', fail);
     video.src = url;
     const timer = setInterval(() => feeds.forEach(pump => pump()), 350);
@@ -436,6 +525,8 @@
       stopped = true;
       clearInterval(timer);
       clearTimeout(timeout);
+      video.removeEventListener('seeked', ready);
+      video.removeEventListener('loadedmetadata', checkReady);
       video.removeEventListener('error', fail);
       video.pause();
       video.removeAttribute('src');
@@ -470,6 +561,7 @@
           border-radius:5px; height:26px; cursor:pointer }
         button:enabled:hover { background-color:#ffffff30 }
         button:disabled { cursor:default }
+        #rewind10 { padding:0 1px }
         #back:enabled { background:#d73970; padding:0 10px }
         #back:enabled:hover { background:#f35088 }
         #back:disabled:before { content:""; height:7px; width:7px; border-radius:50%; background:#ff6699 }
@@ -517,11 +609,17 @@
         form button[type=submit] { background:#d73970; padding:0 14px }
         #settings { padding:0 3px; color:#ffacc7 }
         @container (max-width:580px) { section { gap:5px; left:4px; right:4px } }
-        @container (max-width:480px) { #limit, #moments b { display:none } section { padding:4px; gap:3px; font-size:12px } }
+        @container (max-width:480px) { #rewind10, #limit, #moments b { display:none } section { padding:4px; gap:3px; font-size:12px } }
         @container (max-width:390px) { #status { display:none } button { padding:0 3px } }
       </style>
       <video hidden playsinline></video>
       <section aria-label="直播回看">
+        <button id="rewind10" title="后退 10 秒" aria-label="后退 10 秒">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M5 8a9 9 0 1 1-1.6 8M5 3v5h5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+            <text x="12" y="16.5" text-anchor="middle" fill="currentColor" font-size="10" font-weight="bold">10</text>
+          </svg>
+        </button>
         <button id="pause" hidden>暂停</button>
         <select id="rate" hidden aria-label="回放倍速">
           <option value="1">1×</option><option value="1.5">1.5×</option>
@@ -530,7 +628,7 @@
         <span id="status"></span>
         <div id="timeline">
           <canvas hidden aria-label="弹幕热力图，金色标记为看点"></canvas>
-          <input type="range" min="0" max="1" step="0.1" value="1" aria-label="回看进度">
+          <input type="range" min="0" max="1" step="0.1" value="1" aria-label="回看进度，左右键跳转 5 秒，按住 Shift 跳转 30 秒">
           <output hidden></output>
         </div>
         <button id="moments" aria-expanded="false" aria-controls="highlights" aria-label="AI 看点">看点<b></b></button>
@@ -546,7 +644,7 @@
         </button>
         <form id="cache" hidden>
           <div id="usage"><span id="used"></span><meter min="0" aria-label="缓存空间用量"></meter>
-            <small id="earliest"></small><small id="economy"></small></div>
+            <small id="earliest"></small><small id="forecast"></small><small id="economy"></small></div>
           <label><input id="whole" type="checkbox">整场保留 · 仅本页</label>
           <label>缓存时长<input id="minutes" type="number" required min="1" max="${MAX_MINUTES}" step="1">分钟</label>
           <label>空间上限<input id="size" type="number" required min="1" max="${MAX_MB}" step="1">MB</label>
@@ -557,7 +655,7 @@
       </section>`;
     const $ = selector => root.querySelector(selector);
     const video = $('video'), bar = $('section'), slider = $('input[type=range]'), hint = $('output');
-    const label = $('#status'), back = $('#back'), pause = $('#pause');
+    const label = $('#status'), back = $('#back'), pause = $('#pause'), rewind10 = $('#rewind10');
     const settings = $('#settings'), form = $('#cache'), field = $('#minutes');
     const rate = $('#rate'), size = $('#size'), meter = $('meter');
     const entire = $('#whole'), earliest = $('#earliest');
@@ -583,11 +681,12 @@
       else chat.peaks.splice(next, 0, peak);
       peaksChanged = true;
     });
-    let stop, loading, muted, notice, dragging = false, hideTimer, noticeTimer;
+    let stop, loading, pauseOnLoad, muted, notice, dragging = false, hideTimer, noticeTimer;
     let { begin, origin } = room;
     let edge = 0, ranges = [], playing;
     let pressure = false, compressionError = false, protectedFrom = -Infinity;
     let slowUntil = 0, pauseUntil = 0, nextJob = 0, lastTick = 0;
+    let pauses = 0, pauseStart = 0, backoff = 0;
     let observed, quality;
     // 采样当前正在看的播放器，避免把切换源、后台计时器节流误判为设备卡顿。
     function observeLoad(now) {
@@ -607,7 +706,13 @@
         }
       }
       const stalled = !player.paused && player.readyState < 3;
-      if (delay > 300 || dropped >= 0.12 || stalled) pauseUntil = now + 2500;
+      if (delay > 300 || dropped >= 0.12 || stalled) {
+        if (now >= pauseUntil) {
+          pauseStart = now;
+          pauses++;
+        }
+        pauseUntil = now + 2500;
+      }
       if (delay > 80 || dropped >= 0.04 || stalled) slowUntil = now + 8000;
     }
     function qualityAt(time) {
@@ -615,12 +720,13 @@
       if (!range) return time < edge ? '断流 · 跳至下一段' : '';
       const picture = range.stream.tracks.find(t => t.canCompact);
       if (!picture || (!smart && !picture.saved)) return '';
-      return picture.parts.find(p => p && p.end > time)?.type ? '精简' : '原画';
+      const part = picture.partAt(time);
+      return part?.type ? (part.height ? '精简 ' + part.height + 'p' : '精简') : '原画';
     }
 
     // 以可独立解码的一整组为单位计费。相邻看点共享同一组，较高优先级可以替换旧保留。
     function reserve(track, first, size, score) {
-      const budget = Math.min(maxMB * MB * 0.2, RAW_TARGET / 3);
+      const budget = Math.min(maxMB * MB * 0.2, RAW_TARGET / 2);
       if (size > budget) return false;
       const pins = allTracks().flatMap(t => [...t.pins.values()]);
       let total = pins.reduce((sum, p) => sum + p.size, size);
@@ -669,8 +775,8 @@
         let index = track.head + Math.max(0, track.cursor - track.first.id);
         while (index < track.parts.length) {
           const item = track.parts[index];
-          if (item.end > cutoff || item.start + 12 > cutoff) break;
-          if (!item.type && !item.checked && item.key !== false && /avc[13]/i.test(item.mime) && item.size <= archive.maxInputBytes &&
+          if (item.end > cutoff) break;
+          if (!item.type && !item.checked && item.key !== false && compactable(item.mime) && item.size <= archive.maxInputBytes &&
               !track.pins.has(item.id) && !watching(item.start, item.end)) return { track, index };
           index += item.span || 1;
           track.cursor = item.id + (item.span || 1);
@@ -678,16 +784,52 @@
       }
     }
 
-    async function compressNext(used, videos) {
+    function retention(used, minutes, available, saved) {
+      const capacity = maxMB * MB;
+      const free = Math.max(0, capacity - used);
+      let rate = 0, retained = 0;
+      for (const track of tracks) {
+        const input = track.recentBytes / Math.max(track.recentSeconds, 0.01);
+        rate += input;
+        const stats = track.compression;
+        // 至少积累约 12 秒才完全采用实测节省率。独立音轨按原码率计入。
+        const ratio = stats ? stats.saved / Math.max(stats.processed, stats.incoming, input * 12, 1) : 0;
+        retained += input * (1 - ratio);
+      }
+      const spaceLeft = free / Math.max(1, retained);
+      const timeLeft = minutes == null ? Infinity : Math.max(0, minutes * 60 - (edge - begin));
+      if (!form.hidden) {
+        // 清理积压时短时间内压完的可能比新收到的更多。画质调节仍看近期吞吐，
+        // 展示的收益则不能超过现存全部片段（包括原画和音轨）的实际节省比例。
+        const measuredRate = rate * used / Math.max(1, used + saved);
+        const measuredLeft = free / Math.max(1, measuredRate);
+        $('#forecast').textContent = !smart || stream.closed ? '' :
+          tracks.some(t => t.recentSeconds < 3) ? '正在估算可保留时长…' :
+          '按近期码率预计可保留约 ' + formatEstimate(available + Math.min(spaceLeft, measuredLeft, timeLeft));
+      }
+      // 时长留空时以再容纳 5 分钟作为调节余量，不限制历史长度。
+      // 按目标缺口逐步降低码率，同时在接近硬上限时为原画写入留余量。
+      const goal = minutes == null ? 300 : timeLeft;
+      const spaceLoad = used / capacity;
+      const economy = clamp(Math.max((spaceLoad - 0.72) / 0.18,
+        (1.1 - spaceLeft / Math.max(1, goal)) / 0.6), 0, 1);
+      return { rate, spaceLoad, economy, rawSeconds: free / Math.max(1, rate) };
+    }
+
+    async function compressNext(used, videos, { rate, spaceLoad, economy, rawSeconds }) {
       if (!smart) return;
       const now = performance.now();
       observeLoad(now);
       if (encoding || loading != null || now < pauseUntil || now < nextJob) return;
       const raw = videos.reduce((n, t) => n + t.bytes - t.compactBytes, 0);
       // 触发后多处理一些积压，避免刚压缩一段就停下来。优先保留近期原画。
-      const load = Math.max(used / (maxMB * MB * 0.72), raw / RAW_TARGET);
+      const load = Math.max(spaceLoad / 0.72, raw / RAW_TARGET, 30 / Math.max(1, rawSeconds));
       pressure = load >= (pressure ? 0.75 : 1);
-      const cutoff = edge - (load >= 1.8 ? 35 : pressure ? 65 : 1800);
+      // 容量小或码率高时，固定保留 65 秒可能让最老的分片在压缩前就被清掉。
+      // 已精简的历史也占用总容量。至少留 12 秒供看点审核和近期回看。
+      const budget = Math.min(RAW_TARGET, maxMB * MB - (used - raw));
+      const recent = clamp(budget / Math.max(1, rate) * 0.5, 12, load >= 1.8 ? 35 : 65);
+      const cutoff = edge - (pressure ? recent : 1800);
       if (stop && Math.abs(video.currentTime - protectedFrom) >= 20) {
         protectedFrom = video.currentTime;
         for (const videoTrack of videos) videoTrack.cursor = 0;
@@ -698,63 +840,131 @@
       let { index } = job;
       const first = track.parts[index];
       const init = first.init;
-      const cancelled = () => !smart || !host.isConnected || dragging ||
-        loading != null || performance.now() < pauseUntil ||
-        !track.first || track.first.id > first.id;
-      encoding = true;
-      try {
-        // 只在两个关键帧之间替换，避免后面的原画依赖已被压缩的帧。
-        const group = [first];
-        let last = first, size = first.size;
-        let boundary = false;
-        for (let i = index + 1; i < Math.min(track.parts.length, index + 201); i++) {
-          const next = track.parts[i];
-          if (!next || cancelled()) return;
-          if (next.init !== init || next.start > last.end + TOLERANCE || next.type ||
-              (next.key ??= await archive.startsWithKey(init, next.blob))) { boundary = true; break; }
-          if (track.parts[index] !== first) return;
-          if (next.offset !== first.offset || next.end - first.start > 12 || next.end > cutoff) break;
-          group.push(next);
-          last = next;
-          size += next.size;
-          if (size > archive.maxInputBytes) break;
+      const group = [first];
+      let joined = false;
+      const measure = (size, saved) => {
+        if (track.closed || track.init !== init) return;
+        const stats = track.compression ??= { incoming: 0, processed: 0, saved: 0 };
+        stats.processed += size;
+        stats.saved += saved;
+      };
+      const rejectGroup = () => {
+        if (joined) {
+          // 部分直播源的分片单独有效，拼接后时间戳却不连续。退回逐组处理。
+          for (const part of group) part.single = true;
+          track.cursor = Math.min(track.cursor, first.id);
+        } else {
+          first.checked = true;
+          measure(group.reduce((n, item) => n + item.size, 0), 0);
         }
-        if (cancelled()) return;
-        if (track.closed && last === track.parts.at(-1)) boundary = true;
-        if (!boundary || size > archive.maxInputBytes) { first.checked = true; return; }
-        track.cursor = last.id + 1;
-        if (watching(first.start, last.end)) return;
-        const level = tier(track, first, last, size);
-        if (level === 'original') return;
-        const start = performance.now();
-        const result = await archive.compact(init, group.map(p => p.blob), cancelled, {
-          slow: () => performance.now() < slowUntil,
-          tight: pressure,
-          ordinary: level === 'ordinary'
-        });
-        if (cancelled() || watching(first.start, last.end)) {
+      };
+      // 短时掉帧只挂起当前任务。持续过载才放弃这组，不能一恢复就从同一帧重启。
+      const initialPauses = pauses;
+      const paused = () => performance.now() < pauseUntil;
+      let interrupted = false, overloaded = false, started = false;
+      const cancelled = () => {
+        if (interrupted) return true;
+        overloaded = pauses - initialPauses >= 3 || (paused() && performance.now() - pauseStart >= 9000);
+        return interrupted = overloaded || !smart || !host.isConnected || dragging ||
+          loading != null || !track.first || track.first.id > first.id;
+      };
+      function interrupt() {
+        if (!started || !track.first || track.first.id > first.id) return;
+        if (overloaded) {
+          backoff = Math.min(60000, backoff ? backoff * 2 : 5000);
+          nextJob = performance.now() + backoff;
+          slowUntil = nextJob + 8000;
+        } else if (!first.retried) {
+          first.retried = true;
           track.cursor = Math.min(track.cursor, first.id);
           return;
         }
+        for (const part of group) part.checked = true;
+        measure(group.reduce((n, p) => n + p.size, 0), 0);
+      }
+      encoding = true;
+      try {
+        // 短分片各自编码会反复写入关键帧和初始化信息。只合并连续的普通画面，
+        // 看点与正在看的位置仍按原关键帧边界处理，避免扩大原画保护区。
+        const until = first.start + 6;
+        const join = !first.single && !first.retried && !watching(first.start, until) &&
+          !chat.peaks.some(p => p.time > first.start - 22 && p.time < until + 22);
+        let bytes = first.size, boundary = 0;
+        for (let i = index + 1; i < Math.min(track.parts.length, index + 201); i++) {
+          const next = track.parts[i];
+          if (!next || cancelled()) return;
+          if (next.init !== init || next.start > group.at(-1).end + TOLERANCE || next.type) {
+            boundary = group.length;
+            break;
+          }
+          if (next.key ??= await archive.startsWithKey(init, next.blob)) {
+            boundary = group.length;
+            if (!join || next.checked || next.single || next.retried || track.pins.has(next.id)) break;
+          }
+          if (track.parts[index] !== first) return;
+          if (next.offset !== first.offset || next.end - first.start > 12) break;
+          if (boundary && (next.end > until + 0.001 || next.end > cutoff || bytes + next.size > 4 * MB)) break;
+          if (next.end > cutoff) return;
+          if (bytes + next.size > archive.maxInputBytes) break;
+          group.push(next);
+          bytes += next.size;
+        }
+        if (cancelled()) return;
+        if (group.at(-1) === track.parts.at(-1)) {
+          if (track.closed) boundary = group.length;
+          else if (!boundary) return;
+        }
+        if (!boundary) { first.checked = true; return; }
+        group.length = boundary;
+        const last = group.at(-1);
+        const size = group.reduce((n, item) => n + item.size, 0);
+        joined = group.some((item, i) => i > 0 && item.key);
+        track.cursor = last.id + 1;
+        if (watching(first.start, last.end)) return;
+        const level = tier(track, first, last, size);
+        if (level === 'original') return measure(size, 0);
+        const start = performance.now();
+        started = true;
+        const result = await archive.compact(init, group.map(p => p.blob), cancelled, {
+          slow: () => performance.now() < slowUntil,
+          paused,
+          pacing: () => !document.hidden && !(stop ? video : live).paused,
+          economy,
+          joined,
+          ordinary: level === 'ordinary'
+        });
+        if (cancelled() || watching(first.start, last.end)) return interrupt();
         const elapsed = performance.now() - start;
-        if (elapsed > (last.end - first.start) * 800) slowUntil = performance.now() + 8000;
+        if (start >= slowUntil && elapsed > (last.end - first.start) * 900) slowUntil = performance.now() + 8000;
         nextJob = performance.now() + Math.min(1200, elapsed * (slowUntil > performance.now() ? 1 : 0.2));
-        if (!result) { first.checked = true; return; }
+        if (!result || (joined && Math.abs(result.duration - (last.end - first.start)) > TOLERANCE)) {
+          rejectGroup();
+          return;
+        }
         // 编码期间前面的分片可能已被清理。重新定位，整组一次写回。
         index = track.head + first.id - track.first.id;
         if (track.parts[index] !== first || track.parts[index + group.length - 1] !== last) return;
         const saved = size - result.blob.size;
-        const clip = { ...first, ...result, size: result.blob.size, end: last.end, span: group.length, saved };
+        const clip = { ...first, blob: result.blob, type: result.type, height: result.height,
+          size: result.blob.size, end: last.end, span: group.length, saved };
         track.parts[index] = clip;
         track.parts.fill(null, index + 1, index + group.length);
         track.bytes -= saved;
         track.saved += saved;
         track.compactBytes += clip.size;
+        measure(size, saved);
+        backoff = 0;
         compressionError = false;
-        if (temporary && !track.storeError) await track.moveToTemp(clip);
+        if (temporary && !track.storeError) {
+          const owner = room.streams.find(s => s.tracks.includes(track));
+          const audio = owner?.tracks.find(t => /^audio\/mp4/i.test(t.type) && !t.canCompact);
+          await track.moveToTemp(clip, audio);
+        }
       } catch {
-        if (!cancelled()) {
-          first.checked = true;
+        if (cancelled()) {
+          interrupt();
+        } else {
+          rejectGroup();
           compressionError = true;
         }
       } finally {
@@ -861,6 +1071,7 @@
       const pooled = allTracks();
       const videos = pooled.filter(t => t.canCompact);
       const used = cacheBytes(pooled);
+      const saved = videos.reduce((n, t) => n + t.saved, 0);
       const usage = '已用 ' + formatSize(used) + (whole ? ' · 整场保留' : ' / ' + formatSize(maxMB * MB));
       settings.title = '缓存设置 · ' + usage;
       if (!form.hidden) {
@@ -868,16 +1079,16 @@
         meter.hidden = whole;
         meter.max = maxMB * MB;
         meter.value = used;
-        const saved = videos.reduce((n, t) => n + t.saved, 0);
-        const temp = videos.reduce((n, t) => n + t.tempBytes, 0);
+        const temp = pooled.reduce((n, t) => n + t.tempBytes, 0);
         const pinned = videos.reduce((n, t) => n + [...t.pins.values()].reduce((s, p) => s + p.size, 0), 0);
         $('#economy').textContent = !supported ? '当前视频或浏览器不支持智能保留' :
           smart || saved ? '已节省 ' + formatSize(saved) +
+            ' · 页内媒体 ' + formatSize(used - temp) +
             (smart && !tracks.some(t => t.canCompact) ? ' · 当前画质暂不支持压缩' : '') +
             (pinned ? ' · 看点原画 ' + formatSize(pinned) : '') +
             (temp ? ' · 临时缓存 ' + formatSize(temp) : '') +
-            (videos.some(t => t.storeError) ? ' · 临时缓存不可用，保留页内副本' : '') +
-            (smart && performance.now() < pauseUntil ? ' · 暂缓压缩' :
+            (pooled.some(t => t.storeError) ? ' · 临时缓存不可用，保留页内副本' : '') +
+            (smart && (performance.now() < pauseUntil || (backoff && performance.now() < nextJob)) ? ' · 暂缓压缩' :
               smart && performance.now() < slowUntil ? ' · 降速压缩' : encoding ? ' · 压缩中' :
               compressionError ? ' · 编码失败，保留原片' : '') : '';
       }
@@ -886,7 +1097,6 @@
       if (stream.closed) back.textContent = stop ? '退出回看' : '等待重连';
       const spans = room.streams.flatMap(playable);
       edge = Math.max(0, liveEdge, spans.findLast(r => r.stream !== stream)?.end ?? 0);
-      compressNext(used, videos);
       const empty = !spans.length;
       const minutes = durationLimit(tracks);
       const cutoff = Math.max(begin, whole || minutes == null ? 0 : edge - minutes * 60);
@@ -894,9 +1104,9 @@
       begin = empty ? edge : Math.max(cutoff, ranges[0]?.start ?? edge);
       if (edge <= begin) {
         if (stop) goLive();
-        slider.disabled = true;
+        rewind10.disabled = slider.disabled = true;
         label.textContent = !whole && empty && edge > 0 ? '请调高容量' : '等待缓存';
-        label.title = earliest.textContent = '';
+        label.title = earliest.textContent = $('#forecast').textContent = '';
         updateChat();
         return;
       }
@@ -907,7 +1117,10 @@
       updateChat();
       slider.min = begin;
       slider.max = edge;
-      slider.disabled = edge - begin < 1;
+      const available = ranges.reduce((sum, r) => sum + Math.min(r.end, edge) - Math.max(r.start, begin), 0);
+      const plan = retention(used, minutes, available, saved);
+      if (smart) compressNext(used, videos, plan);
+      rewind10.disabled = slider.disabled = available < 1;
       const gaps = [];
       const percent = t => 100 * (t - begin) / (edge - begin) + '%';
       for (let i = 1; i < ranges.length; i++) {
@@ -922,7 +1135,7 @@
       slider.value = time;
       slider.style.setProperty('--pct', 100 * clamp((time - begin) / (edge - begin), 0, 1) + '%');
       label.textContent = notice || (loading != null ? '载入中…' :
-        stop ? (qualityAt(time) || '回看') + ' −' + clock(Math.max(0, edge - time)) : '已缓存 ' + clock(edge - begin));
+        stop ? (qualityAt(time) || '回看') + ' −' + clock(Math.max(0, edge - time)) : '已缓存 ' + clock(available));
       slider.setAttribute('aria-valuetext', stop ? label.textContent : back.textContent);
       if (stop && loading == null) {
         if (time < begin - 1 || time >= edge - 0.35) return goLive();
@@ -951,10 +1164,24 @@
       if (!range) return goLive();
       time = Math.max(time, begin, range.start);
       if (time >= edge - 0.5) return goLive();
-      playing = range;
       notice = '';
+      if (stop && loading == null && playing.stream === range.stream && !video.error) {
+        const buffered = video.buffered;
+        for (let i = 0; i < buffered.length; i++) {
+          if (buffered.start(i) > time || buffered.end(i) < time + 0.1) continue;
+          video.currentTime = time;
+          if (paused) video.pause();
+          else if (video.paused) video.play().catch(goLive);
+          pause.textContent = paused ? '播放' : '暂停';
+          update();
+          show();
+          return;
+        }
+      }
+      playing = range;
       if (stop) stop();
       else muted = live.muted;
+      pauseOnLoad = paused;
       loading = time;
       video.volume = live.volume;
       video.muted = muted;
@@ -962,12 +1189,11 @@
       video.defaultPlaybackRate = Number(rate.value);
       back.disabled = false;
       back.textContent = '回到直播';
-      stop = replay(video, range, time, () => {
+      stop = replay(video, range, time, paused, () => {
         live.muted = true;
         video.hidden = pause.hidden = rate.hidden = false;
         video.playbackRate = Number(rate.value);
         host.setAttribute('replay', '');
-        if (paused) video.pause();
         pause.textContent = paused ? '播放' : '暂停';
         loading = null;
         update();
@@ -981,6 +1207,7 @@
       show();
     }
     function toggle() {
+      if (loading != null) return;
       if (video.paused) video.play().catch(goLive);
       else video.pause();
       pause.textContent = video.paused ? '播放' : '暂停';
@@ -988,6 +1215,29 @@
     pause.onclick = video.onclick = toggle;
     rate.onchange = () => { video.playbackRate = Number(rate.value); };
     back.onclick = goLive;
+    const isPaused = () => !!stop && (loading == null ? video.paused : pauseOnLoad);
+    // 按实际能播放的秒数移动。遇到断流时，剩余的秒数从下一段接着算。
+    function skip(seconds) {
+      if (slider.disabled) return;
+      const time = loading ?? (stop ? video.currentTime : edge);
+      const forward = seconds > 0;
+      let left = Math.abs(seconds);
+      for (let n = 0; n < ranges.length; n++) {
+        const range = ranges[forward ? n : ranges.length - n - 1];
+        const start = Math.max(range.start, forward ? time : begin);
+        const end = Math.min(range.end, forward ? edge : time);
+        if (end <= start) continue;
+        if (left <= end - start) return seek(forward ? start + left : end - left, isPaused());
+        left -= end - start;
+      }
+      seek(forward ? edge : begin, isPaused());
+    }
+    rewind10.onclick = () => skip(-10);
+    slider.onkeydown = event => {
+      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+      event.preventDefault();
+      skip((event.key === 'ArrowLeft' ? -1 : 1) * (event.shiftKey ? 30 : 5));
+    };
     function updateLimit() {
       const minutes = durationLimit(tracks);
       $('#limit').textContent = whole ? '整场' : minutes == null ? '智能' : minutes % 60 === 0 ? minutes / 60 + '小时' : minutes + '分钟';
@@ -998,7 +1248,7 @@
         ? '本页不设时长和空间上限。4 Mbps 每小时约占 1.8 GB。仅保留已收到的内容，刷新、换房或关页会清空。'
         : supported
         ? '智能保留 · 时长留空只按容量清理。普通历史最高精简至 540p，看点附近最高 720p，重点片段按预算保留原画。压缩不可逆。' +
-          (temporary && !allTracks().some(t => t.storeError) ? '精简片段使用浏览器临时缓存，可能写入磁盘，共用空间上限。' : '临时缓存不可用，精简片段保留在页内。')
+          (temporary && !allTracks().some(t => t.storeError) ? '精简画面和对应音频使用浏览器临时缓存，可能写入磁盘，共用空间上限。' : '临时缓存不可用，精简片段保留在页内。')
         : '达到任一上限就移除最早的片段。缩小范围会立即清理，已清理的内容无法恢复。';
     }
     entire.onchange = displayPolicy;
@@ -1096,7 +1346,7 @@
     slider.onchange = () => {
       dragging = false;
       hint.hidden = true;
-      seek(slider.valueAsNumber);
+      seek(slider.valueAsNumber, isPaused());
     };
     slider.onlostpointercapture = slider.onpointercancel = () => {
       dragging = false;
@@ -1123,7 +1373,7 @@
       room.begin = begin;
       room.origin = origin;
       if (stop) {
-        room.resume = { time: loading ?? video.currentTime, rate: rate.value, paused: loading == null && video.paused };
+        room.resume = { time: loading ?? video.currentTime, rate: rate.value, paused: isPaused() };
         stop();
         live.muted = muted;
       }

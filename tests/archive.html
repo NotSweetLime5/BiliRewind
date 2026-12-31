@@ -4,7 +4,7 @@
 <button id="start">开始测试</button>
 <pre></pre>
 <div id="live-player" style="position:relative;width:800px;height:450px"><video muted playsinline style="width:100%"></video></div>
-<script>history.replaceState(null, '', '/5678');</script>
+<script>history.replaceState(null, '', '/5678' + location.search);</script>
 <script src="/BiliRewind/archive.js"></script>
 <script>
   const encoder = window.__biliRewindArchive;
@@ -139,8 +139,132 @@
     }
     throw new Error('未找到 AAC 分片');
   }
+  // ?focus 只跑短窗口分轨压缩，和下面的合轨测试使用同一份生成器。
+  async function shortWindow(picture, sound) {
+    const live = document.querySelector('video');
+    const source = new MediaSource();
+    live.src = URL.createObjectURL(source);
+    await event(source, 'sourceopen');
+    const host = () => document.querySelector('bili-rewind');
+    const $ = selector => host()?.shadowRoot.querySelector(selector);
+    const video = source.addSourceBuffer(videoType), audio = source.addSourceBuffer(audioType);
+    const write = async (buffer, blob) => {
+      buffer.appendBuffer(await blob.arrayBuffer());
+      await event(buffer, 'updateend');
+    };
+    const start = async (buffer, file) => {
+      await write(buffer, file.init);
+      let end = 0;
+      while (end < 38) {
+        buffer.timestampOffset = end;
+        await write(buffer, file.segment);
+        end = buffer.buffered.end(buffer.buffered.length - 1);
+      }
+      return end;
+    };
+    const end = Math.min(await start(video, picture), await start(audio, sound));
+    live.currentTime = end - 1;
+    await wait(() => +$('input[type=range]')?.max > 36);
+    $('#settings').click();
+    const before = $('meter').value;
+    const compact = encoder.compact, put = IDBObjectStore.prototype.put;
+    const Worker = window.Worker;
+    let blocked = 0;
+    window.Worker = class { constructor() { blocked++; throw new DOMException('禁止 Worker', 'SecurityError'); } };
+    const calls = [], writes = [], budgets = [];
+    let reads = 0, firstReads, failed;
+    const proto = OffscreenCanvasRenderingContext2D.prototype;
+    const read = proto.getImageData;
+    proto.getImageData = function (...args) { reads++; return read.apply(this, args); };
+    IDBObjectStore.prototype.put = function (blob, key) {
+      if (this.name === 'clips') {
+        // 前两段正常写入，第三段在视频已提交请求、独立音频尚未写入时模拟配额不足。
+        if (!failed && writes.length >= 4 && key[0] !== writes[0].key[0]) {
+          failed = { db: this.transaction.db, key: writes.at(-1).key };
+          throw new DOMException('音频写入失败', 'QuotaExceededError');
+        }
+        writes.push({ blob, key });
+      }
+      return put.call(this, blob, key);
+    };
+    encoder.compact = async (...args) => {
+      calls.push(args[1][0]);
+      budgets.push(args[3].economy);
+      if (calls.length === 1) {
+        const bar = $('input[type=range]');
+        bar.dispatchEvent(new Event('pointerdown'));
+        setTimeout(() => bar.dispatchEvent(new Event('pointercancel')), 50);
+        if (args[2]()) throw new Error('模拟拖动中断编码');
+      }
+      const result = await compact(...args);
+      firstReads ??= reads;
+      return result;
+    };
+    try {
+      // 空间使用不到 72%，但按原始码率已不足 30 秒。第一组仍会提前启动。
+      $('#minutes').value = 1;
+      $('#size').value = Math.ceil(before / 0.68 / 1e6);
+      $('button[type=submit]').click();
+      $('#settings').click();
+      await wait(() => calls.length > 0);
+      check(before / $('meter').max < 0.72 && budgets[0] < 1, '按剩余秒数提前压缩，接近可达的时长目标时保留画质');
+      // 容量仅够约 40 秒，等满 65 秒再压缩会一直丢失开头。
+      $('#minutes').value = '';
+      $('#size').value = Math.ceil(before / 0.95 / 1e6);
+      $('button[type=submit]').click();
+      $('#settings').click();
+      const limit = performance.now() + 6000;
+      await wait(() => writes.length > 0 || performance.now() >= limit);
+      log('媒体时长 ' + end.toFixed(1) + ' 秒，容量 ' + $('meter').max + ' 字节，编码调用 ' + calls.length);
+      check(writes.length > 0 && +$('input[type=range]').min < 0.5, '短窗口在淘汰开头前开始压缩');
+      check(calls.length >= 2 && calls[0] === calls[1], '拖动中断的第一组自动重试');
+      check(budgets.includes(1), '空间收紧后自动改用更节省的压缩参数');
+      await wait(() => writes.length >= 4 && $('meter').value < before - picture.segment.size);
+      const aac = writes.filter(w => w.blob.size === sound.segment.size);
+      check(aac.length > 0 && new Set(writes.map(w => w.key[0])).size === 2, '精简画面的独立音轨一起转入临时缓存');
+      const bytes = new Uint8Array(await sound.segment.arrayBuffer());
+      const stored = new Uint8Array(await aac[0].blob.arrayBuffer());
+      check(stored.every((b, i) => b === bytes[i]), '转存的 AAC 逐字节一致');
+      check(firstReads > 0 && firstReads < 40, '首个普通片段读取缩略图 ' + firstReads + ' 次');
+      check(blocked === 1, 'Worker 不可用时只探测一次，回退到可暂停的页面编码');
+      check($('#economy').textContent.includes('页内媒体'), '设置区区分页内媒体与临时缓存');
+      log($('#economy').textContent);
+      await wait(() => failed && $('#economy').textContent.includes('临时缓存不可用'));
+      const rolledBack = failed.db.transaction('clips').objectStore('clips').get(failed.key);
+      await event(rolledBack, 'success');
+      check(rolledBack.result === undefined, '独立音频写入失败时同一段的视频同步回滚');
+      $('button[type=button]').click();
+      const slider = $('input[type=range]');
+      slider.value = 1;
+      slider.dispatchEvent(new Event('change'));
+      await wait(() => !$('video').hidden && $('video').currentTime >= 1.2);
+      check($('video').videoHeight === 540 && $('video').readyState >= 2, '从转存的音视频分轨回放');
+      await wait(() => $('video').currentTime > 5);
+      check(!$('video').paused, '分轨回放可连续跨段');
+      slider.value = 11;
+      slider.dispatchEvent(new Event('change'));
+      await wait(() => $('video').currentTime >= 11.2 && !$('video').paused &&
+        $('video').readyState >= 2 && $('#status').textContent !== '载入中…');
+      check($('video').videoHeight === 540, '写入失败的精简片段仍可从页内副本回看');
+    } finally {
+      encoder.compact = compact;
+      window.Worker = Worker;
+      IDBObjectStore.prototype.put = put;
+      proto.getImageData = read;
+      const url = live.src;
+      live.removeAttribute('src');
+      live.load();
+      URL.revokeObjectURL(url);
+      history.replaceState(null, '', '/5682');
+    }
+  }
   async function run() {
     const [muxed, picture, sound] = await fixture();
+    if (location.search === '?focus') {
+      await shortWindow(picture, sound);
+      document.title = 'PASS';
+      return;
+    }
     const { init, segment } = muxed;
     const existing = await databases();
     const localDatabases = async () => (await databases()).filter(name => !existing.includes(name));
@@ -206,13 +330,14 @@
     let frames = 0, dropped = 0;
     live.getVideoPlaybackQuality = () => ({ totalVideoFrames: frames, droppedVideoFrames: dropped });
     const compactVideo = encoder.compact;
-    let busy = 0, jobs = 0, maxBusy = 0, slowed = false;
+    let busy = 0, jobs = 0, maxBusy = 0, slowed = false, running;
     encoder.compact = async (...args) => {
       jobs++;
       maxBusy = Math.max(maxBusy, ++busy);
-      slowed ||= args[3]?.slow();
+      running = args[3];
+      slowed ||= running.slow();
       try { return await compactVideo(...args); }
-      finally { busy--; }
+      finally { busy--; running = null; }
     };
     check($('#minutes').value === '' && !$('#size').disabled && !$('#whole').checked,
       '智能模式解除时长限制，保留容量上限');
@@ -221,11 +346,13 @@
     frames = 50;
     dropped = 10;
     $('#settings').click();
-    await wait(() => $('#economy').textContent.includes('暂缓压缩') && !busy);
-    const stoppedAt = jobs;
+    await wait(() => $('#economy').textContent.includes('暂缓压缩') && (!busy || running.paused()));
+    const stoppedAt = jobs, pausedBytes = $('meter').value, pending = running;
     await new Promise(resolve => setTimeout(resolve, 550));
-    check(jobs === stoppedAt, '模拟掉帧 20% 时停止启动新任务');
-    await wait(() => $('#economy').textContent.includes('降速压缩') && slowed);
+    check(jobs === stoppedAt && running === pending && $('meter').value === pausedBytes,
+      '模拟掉帧 20% 时挂起在途任务，不启动新任务，不写回片段');
+    await wait(() => $('#economy').textContent.includes('降速压缩') &&
+      (slowed || (running?.slow() && !running.paused())));
     check(maxBusy === 1, '恢复后降速，编码始终串行');
     delete live.getVideoPlaybackQuality;
     await wait(() => $('meter').value < used - 0.5 * segment.size);
